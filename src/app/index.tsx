@@ -1,22 +1,31 @@
-import { SymbolView } from 'expo-symbols';
+import * as Haptics from 'expo-haptics';
+import { useFocusEffect } from 'expo-router';
 import Storage from 'expo-sqlite/kv-store';
-import { useEffect, useRef, useState } from 'react';
+import { SymbolView } from 'expo-symbols';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Alert,
   Animated,
+  AppState,
   Easing,
   Keyboard,
   KeyboardAvoidingView,
+  LayoutAnimation,
   Modal,
+  PanResponder,
   Platform,
   Pressable,
   ScrollView,
   StyleSheet,
   Text,
   TextInput,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import Svg, { Circle } from 'react-native-svg';
+import { migrateTaskStatus, taskProgress, transitionTask, type TaskAction, type TaskHistoryEntry, type TaskStatus } from '../utils/task-status';
+import { settleSheetDismiss } from '../utils/sheet-dismiss';
 
 type TaskCategory = 'work' | 'study' | 'sport' | 'health' | 'home' | 'shopping' | 'finance' | 'rest' | 'meeting' | 'personal' | 'other';
 type TaskPriority = 'low' | 'normal' | 'high';
@@ -31,8 +40,12 @@ type Task = {
   icon: TaskIcon;
   category: TaskCategory;
   priority: TaskPriority;
-  completed: boolean;
+  status: TaskStatus;
+  history: TaskHistoryEntry[];
 };
+
+type FormMode = 'edit' | 'move' | 'restore' | 'resume' | 'uncomplete';
+type TaskDraft = Pick<Task, 'title' | 'description' | 'date' | 'time' | 'icon' | 'category' | 'priority'>;
 
 const TASKS_STORAGE_KEY = 'dailyflow.tasks.v1';
 const dayLabels = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'];
@@ -105,12 +118,16 @@ const getTaskCategoryLabel = (category: TaskCategory) => taskCategories.find((it
 const getTimeStartMinutes = (time: string) => {
   const match = time.match(/(\d{1,2})\s*:\s*(\d{2})/);
   if (!match) return Number.MAX_SAFE_INTEGER;
-  return Number(match[1]) * 60 + Number(match[2]);
+  const hours = Number(match[1]);
+  const minutes = Number(match[2]);
+  return hours < 24 && minutes < 60 ? hours * 60 + minutes : Number.MAX_SAFE_INTEGER;
 };
 
-const normalizeTask = (rawTask: Partial<Task>, index: number): Task => {
+const normalizeTask = (rawTask: Omit<Partial<Task>, 'status'> & { status?: TaskStatus | 'deferred'; completed?: boolean }, index: number): Task => {
   const category = rawTask.category ?? 'other';
+  const { completed, ...preservedFields } = rawTask;
   return {
+    ...preservedFields,
     id: rawTask.id ?? `task-${Date.now()}-${index}`,
     title: rawTask.title ?? '',
     description: rawTask.description ?? '',
@@ -119,13 +136,118 @@ const normalizeTask = (rawTask: Partial<Task>, index: number): Task => {
     icon: rawTask.icon && rawTask.icon in taskIconNames ? rawTask.icon : category,
     category,
     priority: rawTask.priority ?? 'normal',
-    completed: rawTask.completed ?? false,
+    status: migrateTaskStatus({ status: rawTask.status, completed }),
+    history: Array.isArray(rawTask.history) ? rawTask.history : [],
   };
 };
 
+const AnimatedCircle = Animated.createAnimatedComponent(Circle);
+const circumference = 2 * Math.PI * 34;
+const greetingFor = (date: Date) => {
+  const hour = date.getHours();
+  return hour >= 6 && hour < 12 ? 'Доброе утро' : hour < 18 && hour >= 12 ? 'Добрый день' : hour >= 18 && hour < 23 ? 'Добрый вечер' : 'Доброй ночи';
+};
+
+const SWIPE_ACTION_WIDTH = 68;
+const SWIPE_ACTION_GAP = 2;
+const SWIPE_RIGHT_WIDTH = SWIPE_ACTION_WIDTH * 2 + SWIPE_ACTION_GAP;
+
+function SwipeTask({ task, openId, onOpen, onEdit, onDelete, onDefer, onResume, onRestore, onMove, onCancel, onToggle }: {
+  task: Task;
+  openId: string | null;
+  onOpen: (id: string | null) => void;
+  onEdit: (task: Task) => void;
+  onDelete: (task: Task) => void;
+  onDefer: (task: Task) => void;
+  onResume: (task: Task) => void;
+  onRestore: (task: Task) => void;
+  onMove: (task: Task) => void;
+  onCancel: (task: Task) => void;
+  onToggle: (task: Task) => void;
+}) {
+  const [position] = useState(() => new Animated.Value(0));
+  const isClosing = useRef(false);
+  const [closing, setClosing] = useState(false);
+  let startOffset = 0;
+  const completed = task.status === 'completed';
+  const leftActionCount = task.status === 'cancelled' ? 1 : task.status === 'completed' ? 2 : 3;
+  const leftWidth = SWIPE_ACTION_WIDTH * leftActionCount + SWIPE_ACTION_GAP * (leftActionCount - 1);
+  useEffect(() => {
+    if (openId !== task.id) {
+      Animated.spring(position, { toValue: 0, useNativeDriver: true }).start();
+    }
+    return () => position.stopAnimation();
+  }, [openId, position, task.id]);
+  const responder = PanResponder.create({
+    onMoveShouldSetPanResponder: (_, gesture) => !closing && Math.abs(gesture.dx) > 12 && Math.abs(gesture.dx) > Math.abs(gesture.dy) * 1.5,
+    onPanResponderGrant: () => { position.stopAnimation((value) => { startOffset = value; }); onOpen(task.id); },
+    onPanResponderMove: (_, gesture) => position.setValue(Math.max(-SWIPE_RIGHT_WIDTH, Math.min(leftWidth, startOffset + gesture.dx))),
+    onPanResponderRelease: (_, gesture) => {
+      const x = startOffset + gesture.dx;
+      const target = x > 50 ? leftWidth : x < -50 ? -SWIPE_RIGHT_WIDTH : 0;
+      Animated.spring(position, { toValue: target, useNativeDriver: true }).start();
+      if (target) void Haptics.selectionAsync().catch(() => {});
+      else onOpen(null);
+    },
+    onPanResponderTerminate: () => { onOpen(null); Animated.spring(position, { toValue: 0, useNativeDriver: true }).start(); },
+  });
+  const closeThen = (fn: (task: Task) => void) => {
+    if (isClosing.current) return;
+    isClosing.current = true;
+    setClosing(true);
+    Animated.timing(position, { toValue: 0, duration: 180, useNativeDriver: true }).start(({ finished }) => {
+      isClosing.current = false;
+      setClosing(false);
+      if (finished) {
+        onOpen(null);
+        fn(task);
+      }
+    });
+  };
+  const action = (label: string, symbol: { ios: string; android: string; web: string }, color: string, backgroundColor: string, fn: (task: Task) => void) => (
+    <Pressable accessibilityRole="button" accessibilityLabel={`${label}: ${task.title}`} style={[styles.swipeAction, { backgroundColor }]} onPress={() => closeThen(fn)}>
+      <SymbolView name={symbol as typeof taskIconNames.other} tintColor={color} size={19} />
+      <Text numberOfLines={2} adjustsFontSizeToFit style={[styles.swipeActionText, { color }]}>{label}</Text>
+    </Pressable>
+  );
+  return (
+    <View style={styles.swipeContainer}>
+      <View style={styles.swipeLeft}>
+        {task.status === 'active' && action('Отложить', { ios: 'clock', android: 'schedule', web: 'schedule' }, '#E4C86A', '#4A4228', onDefer)}
+        {task.status === 'postponed' && action('Возобновить', { ios: 'play', android: 'play_arrow', web: 'play_arrow' }, '#E4C86A', '#4A4228', onResume)}
+        {task.status === 'cancelled' && action('Восстановить', { ios: 'arrow.uturn.backward', android: 'undo', web: 'undo' }, '#C2C5CC', '#383A40', onRestore)}
+        {task.status === 'completed' && action('Вернуть в активные', { ios: 'arrow.uturn.backward', android: 'undo', web: 'undo' }, '#8BE0BE', '#29443A', onToggle)}
+        {task.status !== 'cancelled' && action('Перенести', { ios: 'calendar', android: 'calendar_month', web: 'calendar_month' }, '#84B9E0', '#293D50', onMove)}
+        {(task.status === 'active' || task.status === 'postponed') && action('Отменить', { ios: 'nosign', android: 'block', web: 'block' }, '#C2C5CC', '#383A40', onCancel)}
+      </View>
+      <View style={styles.swipeRight}>
+        {action('Редактировать', { ios: 'pencil', android: 'edit', web: 'edit' }, '#8BE0BE', '#29443A', onEdit)}
+        {action('Удалить', { ios: 'trash', android: 'delete_outline', web: 'delete_outline' }, '#E58B92', '#4A3035', onDelete)}
+      </View>
+      <Animated.View style={{ transform: [{ translateX: position }] }} {...responder.panHandlers}>
+        <Pressable onPress={() => openId === task.id ? closeThen(onEdit) : onEdit(task)} style={styles.taskCard}>
+          <View style={[styles.taskAccent, { backgroundColor: completed ? '#5F756D' : priorityColors[task.priority] }]} />
+          <View style={[styles.taskIcon, { backgroundColor: completed ? '#263A35' : `${priorityColors[task.priority]}22` }]}>
+            <SymbolView name={taskIconNames[task.icon]} tintColor={completed ? '#7AE5C0' : priorityColors[task.priority]} size={18} />
+          </View>
+          <View style={styles.taskBody}>
+            <Text numberOfLines={1} style={[styles.taskTitle, completed && styles.taskTitleCompleted, completed && { color: '#858F8A' }]}>{task.title}</Text>
+            <View style={styles.taskMeta}><Text style={[styles.taskTag, { color: priorityColors[task.priority] }]}>{getTaskCategoryLabel(task.category)}</Text><View style={[styles.priorityDot, { backgroundColor: priorityColors[task.priority] }]} /><Text style={styles.taskTime}>{task.time}</Text></View>
+          </View>
+          <Pressable disabled={task.status === 'cancelled'} accessibilityRole="checkbox" accessibilityState={{ checked: completed, disabled: task.status === 'cancelled' }} accessibilityLabel={`Выполнено: ${task.title}`} onPress={(event) => { event.stopPropagation(); onToggle(task); }} style={styles.taskCheckboxButton} hitSlop={6}>
+            <View style={[styles.taskCheckbox, { backgroundColor: completed ? '#7AE5C0' : 'transparent', borderColor: completed ? '#7AE5C0' : '#9A9CA5' }]}>{completed && <SymbolView name={{ ios: 'checkmark', android: 'check', web: 'check' }} tintColor="#10231E" size={12} />}</View>
+          </Pressable>
+        </Pressable>
+      </Animated.View>
+    </View>
+  );
+}
+
 export default function HomeScreen() {
   const insets = useSafeAreaInsets();
-  const todayDate = toDateKey(new Date());
+  const { height: windowHeight } = useWindowDimensions();
+  const [now, setNow] = useState(() => new Date());
+  const todayDate = toDateKey(now);
   const [selectedDate, setSelectedDate] = useState(todayDate);
   const [weekStart, setWeekStart] = useState(() => getStartOfWeek(new Date()));
   const [tasks, setTasks] = useState<Task[]>([]);
@@ -139,16 +261,38 @@ export default function HomeScreen() {
   const [taskCategory, setTaskCategory] = useState<TaskCategory>('personal');
   const [taskPriority, setTaskPriority] = useState<TaskPriority>('normal');
   const [titleError, setTitleError] = useState('');
+  const [timeError, setTimeError] = useState('');
   const [editingTaskId, setEditingTaskId] = useState<string | null>(null);
-  const [taskFilter, setTaskFilter] = useState<'all' | 'active' | 'urgent'>('all');
+  const [taskFilter, setTaskFilter] = useState<'all' | 'completed' | 'postponed' | 'cancelled'>('all');
+  const [formMode, setFormMode] = useState<FormMode>('edit');
+  const [initialDraft, setInitialDraft] = useState<TaskDraft | null>(null);
+  const [completedExpanded, setCompletedExpanded] = useState(false);
+  const [openSwipeId, setOpenSwipeId] = useState<string | null>(null);
   const [isDatePickerVisible, setDatePickerVisible] = useState(false);
   const [datePickerMonth, setDatePickerMonth] = useState(() => new Date());
   const [isIconPickerVisible, setIconPickerVisible] = useState(false);
   const [isKeyboardVisible, setKeyboardVisible] = useState(false);
   const [keyboardProgress] = useState(() => new Animated.Value(0));
   const keyboardAnimation = useRef<Animated.CompositeAnimation | null>(null);
-  const [taskAnimationState, setTaskAnimationState] = useState<{ id: string; value: Animated.Value } | null>(null);
   const [progressAnimation] = useState(() => new Animated.Value(0));
+  const [completedAnimation] = useState(() => new Animated.Value(0));
+  const [sheetPosition] = useState(() => new Animated.Value(0));
+  const [isSheetDismissing, setSheetDismissing] = useState(false);
+  const writeQueue = useRef(Promise.resolve());
+
+  useEffect(() => {
+    const timer = setInterval(() => setNow(new Date()), 60_000);
+    const subscription = AppState.addEventListener('change', (state) => { if (state === 'active') setNow(new Date()); });
+    return () => { clearInterval(timer); subscription.remove(); };
+  }, []);
+
+  useFocusEffect(useCallback(() => () => {
+    Keyboard.dismiss();
+    setModalVisible(false);
+    setDatePickerVisible(false);
+    setIconPickerVisible(false);
+    setOpenSwipeId(null);
+  }, []));
 
   useEffect(() => {
     let isMounted = true;
@@ -159,16 +303,18 @@ export default function HomeScreen() {
           setTasks([]);
         } else {
           try {
-            const parsedTasks = JSON.parse(serializedTasks) as Partial<Task>[];
-            setTasks(Array.isArray(parsedTasks) ? parsedTasks.map(normalizeTask) : []);
+            const parsedTasks = JSON.parse(serializedTasks) as (Omit<Partial<Task>, 'status'> & { status?: TaskStatus | 'deferred'; completed?: boolean })[];
+            if (!Array.isArray(parsedTasks)) throw new Error('Invalid task list');
+            setTasks(parsedTasks.map(normalizeTask));
           } catch {
-            setTasks([]);
+            Alert.alert('Ошибка загрузки', 'Не удалось прочитать сохранённые задачи. Данные не будут перезаписаны.');
+            return;
           }
         }
         setTasksLoaded(true);
       })
       .catch(() => {
-        if (isMounted) setTasksLoaded(true);
+        if (isMounted) Alert.alert('Ошибка загрузки', 'Не удалось открыть хранилище задач.');
       });
 
     return () => {
@@ -178,7 +324,10 @@ export default function HomeScreen() {
 
   useEffect(() => {
     if (isTasksLoaded) {
-      Storage.setItem(TASKS_STORAGE_KEY, JSON.stringify(tasks)).catch(() => undefined);
+      const snapshot = JSON.stringify(tasks);
+      writeQueue.current = writeQueue.current.then(() => Storage.setItem(TASKS_STORAGE_KEY, snapshot)).catch(() => {
+        Alert.alert('Ошибка сохранения', 'Не удалось сохранить задачи на устройстве.');
+      });
     }
   }, [isTasksLoaded, tasks]);
 
@@ -240,16 +389,13 @@ export default function HomeScreen() {
   })();
   const selectedDateTasks = tasks.filter((task) => task.date === selectedDate);
   const visibleTasks = selectedDateTasks.filter((task) => {
-    if (taskFilter === 'active') return !task.completed;
-    if (taskFilter === 'urgent') return task.priority === 'high';
-    return true;
+    return task.status === (taskFilter === 'all' ? 'active' : taskFilter);
   }).sort((first, second) => getTimeStartMinutes(first.time) - getTimeStartMinutes(second.time));
-  const completedCount = selectedDateTasks.filter((task) => task.completed).length;
-  const totalCount = selectedDateTasks.length;
+  const completedTasks = selectedDateTasks.filter((task) => task.status === 'completed').sort((a, b) => getTimeStartMinutes(a.time) - getTimeStartMinutes(b.time));
+  const { completed: completedCount, total: totalCount, percent: progressPercent } = taskProgress(selectedDateTasks);
   const remainingCount = totalCount - completedCount;
-  const progressPercent = totalCount === 0 ? 0 : Math.round((completedCount / totalCount) * 100);
   const nextTask = selectedDateTasks
-    .filter((task) => !task.completed)
+    .filter((task) => task.status === 'active' && getTimeStartMinutes(task.time) < 1440 && (selectedDate > todayDate || (selectedDate === todayDate && getTimeStartMinutes(task.time) >= now.getHours() * 60 + now.getMinutes())))
     .sort((first, second) => getTimeStartMinutes(first.time) - getTimeStartMinutes(second.time))[0];
 
   useEffect(() => {
@@ -259,26 +405,34 @@ export default function HomeScreen() {
       easing: Easing.out(Easing.cubic),
       useNativeDriver: false,
     }).start();
+    return () => progressAnimation.stopAnimation();
   }, [progressAnimation, progressPercent]);
 
-  const getTaskAnimation = (task: Task) => taskAnimationState?.id === task.id ? taskAnimationState.value : null;
+  const changeTask = (taskId: string, action: TaskAction) => {
+    const at = new Date().toISOString();
+    LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
+    setTasks((currentTasks) => currentTasks.map((currentTask) => (
+      currentTask.id === taskId ? transitionTask(currentTask, action, at) : currentTask
+    )));
+  };
 
   const toggleTask = (task: Task) => {
-    const nextCompleted = !task.completed;
-    setTasks((currentTasks) => currentTasks.map((currentTask) => (
-      currentTask.id === task.id ? { ...currentTask, completed: nextCompleted } : currentTask
-    )));
-    const animation = new Animated.Value(task.completed ? 1 : 0);
-    setTaskAnimationState({ id: task.id, value: animation });
-    Animated.spring(animation, {
-      toValue: nextCompleted ? 1 : 0,
-      friction: 7,
-      tension: 80,
-      useNativeDriver: false,
-    }).start(() => {
-      setTaskAnimationState((currentAnimation) => currentAnimation?.id === task.id ? null : currentAnimation);
-    });
+    if (task.status === 'completed' && task.date < toDateKey(new Date())) {
+      requestRecovery(task, 'uncomplete');
+      return;
+    }
+    const at = new Date().toISOString();
+    LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
+    setTasks((currentTasks) => currentTasks.map((currentTask) => currentTask.id === task.id
+      ? transitionTask(currentTask, { type: currentTask.status === 'completed' ? 'uncomplete' : 'complete' }, at)
+      : currentTask));
+    void Haptics.selectionAsync().catch(() => {});
   };
+
+  useEffect(() => {
+    Animated.timing(completedAnimation, { toValue: completedExpanded ? 1 : 0, duration: 220, useNativeDriver: false }).start();
+    return () => completedAnimation.stopAnimation();
+  }, [completedAnimation, completedExpanded]);
 
   const selectDate = (dateKey: string, updateTaskDate = false) => {
     if (updateTaskDate) {
@@ -296,12 +450,18 @@ export default function HomeScreen() {
   };
 
   const openDatePicker = (dateKey = selectedDate, updateTaskDate = false) => {
+    Keyboard.dismiss();
     setDatePickerMonth(fromDateKey(dateKey));
     setDatePickerVisible(true);
     if (updateTaskDate) setTaskDate(dateKey);
   };
 
   const openCreateTask = () => {
+    sheetPosition.setValue(0);
+    setSheetDismissing(false);
+    const draft: TaskDraft = { title: '', description: '', date: selectedDate, time: '09:00 – 10:00', icon: 'personal', category: 'personal', priority: 'normal' };
+    setInitialDraft(draft);
+    setFormMode('edit');
     setEditingTaskId(null);
     setTaskTitle('');
     setTaskDescription('');
@@ -311,16 +471,27 @@ export default function HomeScreen() {
     setTaskCategory('personal');
     setTaskPriority('normal');
     setTitleError('');
+    setTimeError('');
     setModalVisible(true);
   };
 
   const closeCreateTask = () => {
+    Keyboard.dismiss();
+    sheetPosition.stopAnimation();
+    setSheetDismissing(false);
     setModalVisible(false);
+    setIconPickerVisible(false);
+    setDatePickerVisible(false);
     setTitleError('');
+    setTimeError('');
     setEditingTaskId(null);
   };
 
-  const openEditTask = (task: Task) => {
+  const openEditTask = (task: Task, mode: FormMode = 'edit') => {
+    sheetPosition.setValue(0);
+    setSheetDismissing(false);
+    setInitialDraft({ title: task.title, description: task.description, date: task.date, time: task.time, icon: task.icon, category: task.category, priority: task.priority });
+    setFormMode(mode);
     setEditingTaskId(task.id);
     setTaskTitle(task.title);
     setTaskDescription(task.description);
@@ -330,6 +501,7 @@ export default function HomeScreen() {
     setTaskCategory(task.category);
     setTaskPriority(task.priority);
     setTitleError('');
+    setTimeError('');
     setModalVisible(true);
   };
 
@@ -343,6 +515,7 @@ export default function HomeScreen() {
           text: 'Удалить',
           style: 'destructive',
           onPress: () => {
+            LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
             setTasks((currentTasks) => currentTasks.filter((currentTask) => currentTask.id !== task.id));
           },
         },
@@ -350,56 +523,186 @@ export default function HomeScreen() {
     );
   };
 
-  const openTaskMenu = (task: Task) => {
-    Alert.alert(task.title, undefined, [
-      { text: 'Редактировать', onPress: () => openEditTask(task) },
-      { text: 'Удалить', style: 'destructive', onPress: () => confirmDeleteTask(task) },
-      { text: 'Отмена', style: 'cancel' },
+  const confirmCancelTask = (task: Task) => {
+    if (task.status === 'cancelled') return;
+    Alert.alert('Отменить задачу?', `«${task.title}» останется в списке отменённых задач.`, [
+      { text: 'Назад', style: 'cancel' },
+      {
+        text: 'Отменить задачу',
+        style: 'destructive',
+        onPress: () => {
+          changeTask(task.id, { type: 'cancel' });
+        },
+      },
     ]);
   };
 
-  const createTask = () => {
+  const requestRecovery = (task: Task, mode: 'restore' | 'resume' | 'uncomplete') => {
+    const action = { type: mode } as const;
+    const chooseDate = () => {
+      openEditTask(task, mode);
+      openDatePicker(task.date, true);
+    };
+    if (task.date < toDateKey(new Date()) || mode === 'restore') {
+      Alert.alert('Вернуть задачу?', 'Задача станет активной. Можно сохранить исходную дату или выбрать новую.', [
+        { text: 'Назад', style: 'cancel' },
+        { text: 'Исходная дата', onPress: () => changeTask(task.id, action) },
+        { text: 'Выбрать дату', onPress: chooseDate },
+      ]);
+    } else {
+      changeTask(task.id, action);
+    }
+  };
+
+  const requestMove = (task: Task) => {
+    const open = () => { openEditTask(task, 'move'); openDatePicker(task.date, true); };
+    if (task.status === 'completed') {
+      Alert.alert('Перенести выполненную задачу?', 'После переноса задача снова станет активной.', [
+        { text: 'Назад', style: 'cancel' },
+        { text: 'Перенести', onPress: open },
+      ]);
+    } else open();
+  };
+
+  const requestFormRecovery = (mode: 'restore' | 'resume' | 'uncomplete') => {
+    const chooseDate = () => { setFormMode(mode); openDatePicker(taskDate, true); };
+    if (taskDate < toDateKey(new Date()) || mode === 'restore') {
+      Alert.alert('Вернуть задачу?', 'После сохранения задача станет активной. Можно сохранить исходную дату или выбрать новую.', [
+        { text: 'Назад', style: 'cancel' },
+        { text: 'Исходная дата', onPress: () => setFormMode(mode) },
+        { text: 'Выбрать дату', onPress: chooseDate },
+      ]);
+    } else setFormMode(mode);
+  };
+
+  const createTask = (moveConfirmed = false) => {
     const title = taskTitle.trim();
     if (!title) {
       setTitleError('Введите название задачи');
       return;
     }
-
-    if (editingTaskId) {
-      setTasks((currentTasks) => currentTasks.map((task) => (
-        task.id === editingTaskId
-          ? {
-            ...task,
-            title,
-            description: taskDescription.trim(),
-            date: taskDate,
-            time: taskTime.trim() || '09:00 – 10:00',
-            icon: taskIcon,
-            category: taskCategory,
-            priority: taskPriority,
-          }
-          : task
-      )));
-    } else {
-      setTasks((currentTasks) => [
-        ...currentTasks,
-        {
-          id: `task-${Date.now()}`,
-          title,
-          description: taskDescription.trim(),
-          date: taskDate,
-          time: taskTime.trim() || '09:00 – 10:00',
-          icon: taskIcon,
-          category: taskCategory,
-          priority: taskPriority,
-          completed: false,
-        },
-      ]);
+    const time = taskTime.trim() || '09:00 – 10:00';
+    if (!/^(?:[01]?\d|2[0-3]):[0-5]\d(?:\s*[-–—]\s*(?:[01]?\d|2[0-3]):[0-5]\d)?$/.test(time)) {
+      setTimeError('Введите время в формате ЧЧ:ММ или ЧЧ:ММ – ЧЧ:ММ');
+      return;
     }
-    setModalVisible(false);
-    setTitleError('');
-    setEditingTaskId(null);
+
+    const editedTask = tasks.find((task) => task.id === editingTaskId);
+    const scheduleChanged = !!editedTask && (editedTask.date !== taskDate || editedTask.time !== time);
+    const commit = () => {
+      const at = new Date().toISOString();
+      const newTaskId = `task-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      if (editingTaskId) {
+        setTasks((currentTasks) => currentTasks.map((task) => {
+          if (task.id !== editingTaskId) return task;
+          let updated = task;
+          if (formMode === 'restore' || formMode === 'resume' || formMode === 'uncomplete') {
+            updated = transitionTask(updated, { type: formMode }, at);
+          }
+          if (task.date !== taskDate || task.time !== time) {
+            const isMove = formMode === 'move' || (formMode === 'edit' && task.status === 'completed');
+            updated = transitionTask(updated, { type: isMove ? 'move' : 'edit-schedule', date: taskDate, time }, at);
+          }
+          return { ...updated, title, description: taskDescription.trim(), icon: taskIcon, category: taskCategory, priority: taskPriority };
+        }));
+      } else {
+        setTasks((currentTasks) => [
+          ...currentTasks,
+          {
+            id: newTaskId,
+            title, description: taskDescription.trim(), date: taskDate, time,
+            icon: taskIcon, category: taskCategory, priority: taskPriority,
+            status: 'active', history: [],
+          },
+        ]);
+      }
+      closeCreateTask();
+    };
+
+    if (!moveConfirmed && formMode === 'edit' && editedTask?.status === 'completed' && scheduleChanged) {
+      Alert.alert('Перенести выполненную задачу?', 'После переноса задача снова станет активной.', [
+        { text: 'Назад', style: 'cancel' },
+        { text: 'Перенести', onPress: commit },
+      ]);
+      return;
+    }
+    commit();
   };
+
+  const hasUnsavedChanges = !!initialDraft && (
+    taskTitle !== initialDraft.title || taskDescription !== initialDraft.description ||
+    taskDate !== initialDraft.date || taskTime !== initialDraft.time ||
+    taskIcon !== initialDraft.icon || taskCategory !== initialDraft.category ||
+    taskPriority !== initialDraft.priority ||
+    formMode === 'restore' || formMode === 'resume' || formMode === 'uncomplete'
+  );
+
+  const requestCloseTask = () => {
+    if (!hasUnsavedChanges) {
+      closeCreateTask();
+      return;
+    }
+    const editedTask = tasks.find((task) => task.id === editingTaskId);
+    const completedMove = formMode === 'edit' && editedTask?.status === 'completed' && (editedTask.date !== taskDate || editedTask.time !== taskTime.trim());
+    Alert.alert('Сохранить изменения?', completedMove
+      ? 'Изменения не сохранены. Перенос выполненной задачи вернёт её в активные.'
+      : 'Изменения задачи ещё не сохранены.', [
+      { text: 'Продолжить', style: 'cancel' },
+      { text: 'Не сохранять', style: 'destructive', onPress: closeCreateTask },
+      { text: 'Сохранить', onPress: () => createTask(completedMove) },
+    ]);
+  };
+
+  const sheetCallbacks = useRef({
+    canStart: true,
+    release: (_distance: number, _velocity: number) => {},
+  });
+  useLayoutEffect(() => {
+    sheetCallbacks.current = {
+      canStart: !isSheetDismissing,
+      release: (distance, velocity) => settleSheetDismiss(distance, velocity, hasUnsavedChanges, {
+        animateBack: (after) => Animated.spring(sheetPosition, { toValue: 0, useNativeDriver: true }).start(({ finished }) => {
+          if (finished) after?.();
+        }),
+        animateOut: (after) => {
+          setSheetDismissing(true);
+          Animated.timing(sheetPosition, { toValue: windowHeight, duration: 220, easing: Easing.out(Easing.cubic), useNativeDriver: true }).start(({ finished }) => {
+            if (finished) after();
+            else setSheetDismissing(false);
+          });
+        },
+        close: closeCreateTask,
+        confirm: requestCloseTask,
+      }),
+    };
+  });
+  // PanResponder only stores these callbacks; the ref is read later during touch events.
+  // eslint-disable-next-line react-hooks/refs
+  const [sheetResponder] = useState(() => PanResponder.create({
+    onStartShouldSetPanResponder: () => sheetCallbacks.current.canStart,
+    onPanResponderGrant: () => sheetPosition.stopAnimation(),
+    onPanResponderTerminationRequest: () => false,
+    onPanResponderMove: (_, gesture) => sheetPosition.setValue(Math.max(0, gesture.dy)),
+    onPanResponderRelease: (_, gesture) => sheetCallbacks.current.release(gesture.dy, gesture.vy),
+    onPanResponderTerminate: () => Animated.spring(sheetPosition, { toValue: 0, useNativeDriver: true }).start(),
+  }));
+
+  const renderTask = (task: Task) => (
+    <SwipeTask
+      key={task.id}
+      task={task}
+      openId={openSwipeId}
+      onOpen={setOpenSwipeId}
+      onEdit={openEditTask}
+      onDelete={confirmDeleteTask}
+      onCancel={confirmCancelTask}
+      onToggle={toggleTask}
+      onDefer={(item) => changeTask(item.id, { type: 'postpone' })}
+      onResume={(item) => requestRecovery(item, 'resume')}
+      onRestore={(item) => requestRecovery(item, 'restore')}
+      onMove={requestMove}
+    />
+  );
 
   return (
     <View
@@ -414,7 +717,7 @@ export default function HomeScreen() {
       <View style={styles.content}>
         <View style={styles.header}>
           <View>
-            <Text style={styles.title}>Главное</Text>
+            <Text style={styles.title}>{greetingFor(now)}</Text>
             <Text style={styles.subtitle}>{selectedDate === todayDate ? 'Сегодня' : formatDate(selectedDate)}</Text>
           </View>
           <Pressable style={styles.headerButton} onPress={() => openDatePicker()}>
@@ -447,13 +750,13 @@ export default function HomeScreen() {
         <View style={styles.infoRow}>
           <View style={[styles.infoCard, styles.progressCard]}>
             <View style={styles.progressRing}>
-              <View style={styles.progressRingBase} />
-                <Animated.View style={[styles.progressRingProgressClip, { width: progressAnimation.interpolate({ inputRange: [0, 50, 100], outputRange: [0, 38, 38], extrapolate: 'clamp' }) }]}>
-                <View style={styles.progressRingProgress} />
-                </Animated.View>
-                <Animated.View style={[styles.progressRingProgressLeftClip, { width: progressAnimation.interpolate({ inputRange: [0, 50, 100], outputRange: [0, 0, 38], extrapolate: 'clamp' }) }]}>
-                  <View style={[styles.progressRingProgress, styles.progressRingProgressLeft]} />
-                </Animated.View>
+              <Svg width={76} height={76} style={StyleSheet.absoluteFill}>
+                <Circle cx={38} cy={38} r={34} stroke="#31403B" strokeWidth={8} fill="none" />
+                <AnimatedCircle cx={38} cy={38} r={34} stroke="#8FB9A8" strokeWidth={8} fill="none"
+                  strokeDasharray={`${circumference} ${circumference}`}
+                  strokeDashoffset={progressAnimation.interpolate({ inputRange: [0, 100], outputRange: [circumference, 0], extrapolate: 'clamp' })}
+                  rotation={-90} origin="38, 38" />
+              </Svg>
               <Text style={styles.progressLabel}>{progressPercent}%</Text>
             </View>
             <View>
@@ -461,7 +764,7 @@ export default function HomeScreen() {
               <Text style={styles.infoCaption}>задач</Text>
             </View>
           </View>
-          <View style={[styles.infoCard, styles.meetingCard]}>
+          <Pressable disabled={!nextTask} onPress={() => nextTask && openEditTask(nextTask)} style={[styles.infoCard, styles.meetingCard]}>
             <View style={styles.meetingHeader}>
               <SymbolView
                 name={nextTask ? taskIconNames[nextTask.icon] : { ios: 'calendar', android: 'calendar_month', web: 'calendar_month' }}
@@ -471,9 +774,9 @@ export default function HomeScreen() {
               {nextTask && <View style={[styles.priorityDot, { backgroundColor: priorityColors[nextTask.priority] }]} />}
             </View>
             <Text style={styles.meetingTitle} numberOfLines={1}>{nextTask ? nextTask.title : 'Нет задач'}</Text>
-            <Text style={styles.infoCaption}>{nextTask ? getTaskCategoryLabel(nextTask.category) : 'На эту дату всё выполнено'}</Text>
+            <Text style={styles.infoCaption}>{nextTask ? getTaskCategoryLabel(nextTask.category) : 'Нет предстоящих задач'}</Text>
             <Text style={styles.meetingTime}>{nextTask?.time ?? '—'}</Text>
-          </View>
+          </Pressable>
         </View>
 
         <View style={styles.sectionHeader}>
@@ -481,15 +784,9 @@ export default function HomeScreen() {
           <Text style={styles.sectionCount}>{remainingCount} осталось</Text>
         </View>
         <View style={styles.filterRow}>
-          <Pressable onPress={() => setTaskFilter('all')} style={[styles.filter, taskFilter === 'all' && styles.activeFilter]}>
-            <Text style={taskFilter === 'all' ? styles.activeFilterText : styles.filterText}>Все</Text>
-          </Pressable>
-          <Pressable onPress={() => setTaskFilter('active')} style={[styles.filter, taskFilter === 'active' && styles.activeFilter]}>
-            <Text style={taskFilter === 'active' ? styles.activeFilterText : styles.filterText}>◉ В работе</Text>
-          </Pressable>
-          <Pressable onPress={() => setTaskFilter('urgent')} style={[styles.filter, taskFilter === 'urgent' && styles.activeFilter]}>
-            <Text style={taskFilter === 'urgent' ? styles.activeFilterText : styles.filterText}>ϟ Срочные</Text>
-          </Pressable>
+          {([['all', 'Все'], ['completed', 'Выполненные'], ['postponed', 'Отложенные'], ['cancelled', 'Отменённые']] as const).map(([key, label]) => (
+            <Pressable key={key} onPress={() => { setTaskFilter(key); setOpenSwipeId(null); }} style={[styles.filter, taskFilter === key && styles.activeFilter]}><Text numberOfLines={1} adjustsFontSizeToFit style={taskFilter === key ? styles.activeFilterText : styles.filterText}>{label}</Text></Pressable>
+          ))}
         </View>
 
         <ScrollView
@@ -501,108 +798,54 @@ export default function HomeScreen() {
           overScrollMode="never"
           contentInsetAdjustmentBehavior="never"
         >
-          {visibleTasks.map((task) => (
-            <Pressable
-              key={task.id}
-              onPress={() => openEditTask(task)}
-              style={styles.taskCard}
-            >
-              <View style={[styles.taskAccent, { backgroundColor: task.completed ? '#5F756D' : priorityColors[task.priority] }]} />
-              <View style={[styles.taskIcon, { backgroundColor: task.completed ? '#263A35' : `${priorityColors[task.priority]}22` }]}>
-                <SymbolView name={taskIconNames[task.icon]} tintColor={task.completed ? '#7AE5C0' : priorityColors[task.priority]} size={18} />
-              </View>
-              <View style={styles.taskBody}>
-                <Animated.Text
-                  style={[
-                    styles.taskTitle,
-                    task.completed && styles.taskTitleCompleted,
-                    { color: getTaskAnimation(task)?.interpolate({ inputRange: [0, 1], outputRange: ['#D5D5DA', '#858F8A'] }) ?? (task.completed ? '#858F8A' : '#D5D5DA') },
-                  ]}
-                  numberOfLines={1}
-                >
-                  {task.title}
-                </Animated.Text>
-                <View style={styles.taskMeta}>
-                  <Text style={[styles.taskTag, { color: task.completed ? '#858F8A' : priorityColors[task.priority] }]}>{getTaskCategoryLabel(task.category)}</Text>
-                  <View style={[styles.priorityDot, { backgroundColor: task.completed ? '#858F8A' : priorityColors[task.priority] }]} />
-                  <Text style={styles.taskTime}>◷ {task.time}</Text>
-                </View>
-              </View>
-              <Pressable
-                onPress={(event) => {
-                  event.stopPropagation();
-                  toggleTask(task);
-                }}
-                style={styles.taskCheckboxButton}
-                hitSlop={6}
-              >
-                <Animated.View
-                  style={[
-                    styles.taskCheckbox,
-                    {
-                      backgroundColor: getTaskAnimation(task)?.interpolate({ inputRange: [0, 1], outputRange: ['transparent', '#7AE5C0'] }) ?? (task.completed ? '#7AE5C0' : 'transparent'),
-                      borderColor: getTaskAnimation(task)?.interpolate({ inputRange: [0, 1], outputRange: ['#9A9CA5', '#7AE5C0'] }) ?? (task.completed ? '#7AE5C0' : '#9A9CA5'),
-                    },
-                  ]}
-                >
-                  <Animated.View style={{ opacity: getTaskAnimation(task) ?? (task.completed ? 1 : 0) }}>
-                    <SymbolView name={{ ios: 'checkmark', android: 'check', web: 'check' }} tintColor="#10231E" size={12} />
-                  </Animated.View>
-                </Animated.View>
+          {visibleTasks.map(renderTask)}
+          {visibleTasks.length === 0 && <Text style={styles.emptyTasks}>Нет задач в этом разделе</Text>}
+          {taskFilter === 'all' && (
+            <>
+              <Pressable accessibilityRole="button" accessibilityState={{ expanded: completedExpanded }} style={styles.completedRow} onPress={() => setCompletedExpanded((value) => !value)}>
+                <View style={styles.completedIcon}><Text style={styles.completedIconText}>✓</Text></View>
+                <Text style={styles.completedText}>Выполнено · {completedCount}</Text>
+                <Animated.Text style={[styles.chevron, { transform: [{ rotate: completedAnimation.interpolate({ inputRange: [0, 1], outputRange: ['0deg', '180deg'] }) }] }]}>⌄</Animated.Text>
               </Pressable>
-              <Pressable
-                onPress={(event) => {
-                  event.stopPropagation();
-                  openTaskMenu(task);
-                }}
-                style={styles.taskMenuButton}
-                hitSlop={6}
-              >
-                <SymbolView name={{ ios: 'ellipsis', android: 'more_vert', web: 'more_vert' }} tintColor="#A6A7AE" size={18} />
-              </Pressable>
-            </Pressable>
-          ))}
-          {visibleTasks.length === 0 && <Text style={styles.emptyTasks}>На эту дату задач пока нет</Text>}
+              <Animated.View style={{ height: completedAnimation.interpolate({ inputRange: [0, 1], outputRange: [0, completedTasks.length * 64] }), overflow: 'hidden' }}>
+                {completedTasks.map(renderTask)}
+              </Animated.View>
+            </>
+          )}
         </ScrollView>
 
-        <View style={styles.completedRow}>
-          <View style={styles.completedIcon}><Text style={styles.completedIconText}>✓</Text></View>
-          <Text style={styles.completedText}>Выполнено · {completedCount}</Text>
-          <Text style={styles.chevron}>⌄</Text>
-        </View>
-
-        <Pressable style={styles.addButton} onPress={openCreateTask}>
+        <Pressable disabled={!isTasksLoaded} style={styles.addButton} onPress={openCreateTask}>
           <Text style={styles.addIcon}>＋</Text>
           <Text style={styles.addButtonText}>Добавить задачу</Text>
         </Pressable>
       </View>
 
-      <Modal visible={isModalVisible} transparent animationType="fade" onRequestClose={closeCreateTask}>
-        <KeyboardAvoidingView
+      <Modal visible={isModalVisible || isDatePickerVisible || isIconPickerVisible} transparent animationType="fade" onRequestClose={() => {
+        if (isIconPickerVisible) setIconPickerVisible(false);
+        else if (isDatePickerVisible) setDatePickerVisible(false);
+        else requestCloseTask();
+      }}>
+        <View style={{ flex: 1 }}>
+        {isModalVisible && <KeyboardAvoidingView
           style={styles.modalRoot}
           behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
           keyboardVerticalOffset={0}
         >
-          <Pressable style={styles.modalBackdrop} onPress={closeCreateTask} />
+          <Pressable style={styles.modalBackdrop} onPress={requestCloseTask} />
+          <View pointerEvents="box-none" style={[styles.modalLimit, { paddingTop: insets.top }]}>
+          <Animated.View pointerEvents={isSheetDismissing ? 'none' : 'auto'} style={[styles.modalSheet, { transform: [{ translateY: sheetPosition }] }]}>
           <Animated.View
-            style={[
-              styles.modalCard,
-              {
-                paddingBottom: keyboardProgress.interpolate({
-                  inputRange: [0, 1],
-                  outputRange: [insets.bottom + 16, 14],
-                }),
-              },
-            ]}
+            style={[styles.modalCard, {
+              paddingBottom: keyboardProgress.interpolate({
+                inputRange: [0, 1],
+                outputRange: [insets.bottom + 16, 14],
+              }),
+            }]}
           >
-            <View style={styles.modalHandle} />
-            <Pressable style={styles.modalClose} onPress={closeCreateTask}>
-              <SymbolView
-                name={{ ios: 'xmark', android: 'close', web: 'close' }}
-                tintColor="#C7C8CD"
-                size={14}
-              />
-            </Pressable>
+            <View collapsable={false} {...sheetResponder.panHandlers}>
+            <View style={styles.modalDragHandle}>
+              <View style={styles.modalHandle} />
+            </View>
 
             <Animated.View
               style={[
@@ -642,6 +885,7 @@ export default function HomeScreen() {
                 Запланируйте дело и добавьте детали
               </Animated.Text>
             </Animated.View>
+            </View>
 
             <ScrollView
               style={styles.modalFieldsScroll}
@@ -691,7 +935,7 @@ export default function HomeScreen() {
                 </View>
               </View>
 
-              <Pressable style={styles.fieldCard} onPress={() => setIconPickerVisible(true)}>
+              <Pressable style={styles.fieldCard} onPress={() => { Keyboard.dismiss(); setIconPickerVisible(true); }}>
                 <View style={styles.fieldIcon}>
                   <SymbolView name={taskIconNames[taskIcon]} tintColor="#7AE5C0" size={19} />
                 </View>
@@ -721,13 +965,14 @@ export default function HomeScreen() {
                   <Text style={styles.fieldLabel}>Время</Text>
                   <TextInput
                     value={taskTime}
-                    onChangeText={setTaskTime}
+                    onChangeText={(value) => { setTaskTime(value); setTimeError(''); }}
                     placeholder="09:00 – 10:00"
                     placeholderTextColor="#9A9CA5"
                     style={styles.input}
                   />
                 </View>
               </View>
+              {!!timeError && <Text style={styles.errorText}>{timeError}</Text>}
 
               <View style={styles.priorityField}>
                 <Text style={styles.fieldLabel}>Приоритет</Text>
@@ -744,10 +989,26 @@ export default function HomeScreen() {
                   ))}
                 </View>
               </View>
+              {editingTaskId && (() => {
+                const edited = tasks.find((task) => task.id === editingTaskId);
+                if (!edited) return null;
+                const pending = formMode === 'restore' || formMode === 'resume' || formMode === 'uncomplete';
+                const labels: Record<TaskStatus, string> = { active: 'Активная', postponed: 'Отложена', completed: 'Выполнена', cancelled: 'Отменена' };
+                const mode = edited.status === 'cancelled' ? 'restore' : edited.status === 'postponed' ? 'resume' : edited.status === 'completed' ? 'uncomplete' : null;
+                return <View style={styles.priorityField}>
+                  <Text style={styles.fieldLabel}>Статус</Text>
+                  <View style={styles.statusRow}>
+                    <Text style={styles.fieldValue}>{pending ? 'Будет активной после сохранения' : labels[edited.status]}</Text>
+                    {mode && formMode !== 'move' && <Pressable onPress={() => pending ? setFormMode('edit') : requestFormRecovery(mode)}>
+                      <Text style={styles.cancelButtonText}>{pending ? 'Отменить' : 'Вернуть'}</Text>
+                    </Pressable>}
+                  </View>
+                </View>;
+              })()}
             </ScrollView>
 
             <View style={styles.modalActions}>
-              <Pressable style={styles.createButton} onPress={createTask}>
+              <Pressable style={styles.createButton} onPress={() => createTask()}>
                 <Text style={styles.createButtonText}>{editingTaskId ? 'Сохранить изменения' : 'Создать задачу'}</Text>
               </Pressable>
               <Animated.View
@@ -758,17 +1019,17 @@ export default function HomeScreen() {
                   overflow: 'hidden',
                 }}
               >
-                <Pressable style={styles.cancelButton} onPress={closeCreateTask}>
+                <Pressable style={styles.cancelButton} onPress={requestCloseTask}>
                   <Text style={styles.cancelButtonText}>Отмена</Text>
                 </Pressable>
               </Animated.View>
             </View>
           </Animated.View>
-        </KeyboardAvoidingView>
-      </Modal>
+          </Animated.View>
+          </View>
+        </KeyboardAvoidingView>}
 
-      <Modal visible={isDatePickerVisible} transparent animationType="fade" onRequestClose={() => setDatePickerVisible(false)}>
-        <View style={styles.pickerRoot}>
+      {isDatePickerVisible && <View style={styles.pickerRoot}>
           <Pressable style={styles.modalBackdrop} onPress={() => setDatePickerVisible(false)} />
           <View style={[styles.pickerCard, { paddingBottom: insets.bottom + 16 }]}>
             <View style={styles.modalHandle} />
@@ -800,15 +1061,14 @@ export default function HomeScreen() {
               <Text style={styles.todayButtonText}>Сегодня</Text>
             </Pressable>
           </View>
-        </View>
-      </Modal>
+        </View>}
 
-      <Modal visible={isIconPickerVisible} transparent animationType="fade" onRequestClose={() => setIconPickerVisible(false)}>
-        <View style={styles.pickerRoot}>
+      {isIconPickerVisible && <View style={styles.pickerRoot}>
           <Pressable style={styles.modalBackdrop} onPress={() => setIconPickerVisible(false)} />
           <View style={[styles.pickerCard, styles.iconPickerCard, { paddingBottom: insets.bottom + 16 }]}>
             <View style={styles.modalHandle} />
             <Text style={styles.pickerTitle}>Категория задачи</Text>
+            <ScrollView showsVerticalScrollIndicator={false} bounces={false}>
             <View style={styles.iconPickerGrid}>
               {taskCategories.map((category) => (
                 <Pressable
@@ -825,7 +1085,9 @@ export default function HomeScreen() {
                 </Pressable>
               ))}
             </View>
+            </ScrollView>
           </View>
+        </View>}
         </View>
       </Modal>
     </View>
@@ -871,12 +1133,17 @@ const styles = StyleSheet.create({
   sectionTitle: { color: '#F5F5F5', fontSize: 20, fontWeight: '700' },
   sectionCount: { color: '#85858D', fontSize: 12 },
   filterRow: { flexDirection: 'row', gap: 8 },
-  filter: { paddingHorizontal: 16, height: 34, borderRadius: 17, alignItems: 'center', justifyContent: 'center', backgroundColor: '#1A1B20' },
+  filter: { flex: 1, paddingHorizontal: 3, height: 34, borderRadius: 17, alignItems: 'center', justifyContent: 'center', backgroundColor: '#1A1B20' },
   activeFilter: { backgroundColor: '#7AE5C0' },
   filterText: { color: '#A6A7AE', fontSize: 11 },
   activeFilterText: { color: '#10231E', fontSize: 11, fontWeight: '600' },
   taskList: { flex: 1, minHeight: 0 },
   taskListContent: { gap: 6 },
+  swipeContainer: { overflow: 'hidden', borderRadius: 12, marginBottom: 6 },
+  swipeLeft: { position: 'absolute', left: 0, top: 0, bottom: 0, flexDirection: 'row', gap: SWIPE_ACTION_GAP },
+  swipeRight: { position: 'absolute', right: 0, top: 0, bottom: 0, flexDirection: 'row', gap: SWIPE_ACTION_GAP },
+  swipeAction: { width: SWIPE_ACTION_WIDTH, borderRadius: 10, alignItems: 'center', justifyContent: 'center', gap: 3, paddingHorizontal: 2 },
+  swipeActionText: { color: '#D5D5DA', fontSize: 9, textAlign: 'center' },
   taskCard: { minHeight: 58, borderRadius: 12, flexDirection: 'row', alignItems: 'center', overflow: 'hidden', backgroundColor: '#1A1B20' },
   taskAccent: { width: 4, alignSelf: 'stretch' },
   taskIcon: { width: 38, height: 38, marginLeft: 8, borderRadius: 10, alignItems: 'center', justifyContent: 'center' },
@@ -900,10 +1167,12 @@ const styles = StyleSheet.create({
   addButtonText: { color: '#10231E', fontSize: 15, fontWeight: '700' },
   emptyTasks: { paddingVertical: 20, color: '#85858D', textAlign: 'center', fontSize: 13 },
   modalRoot: { flex: 1, justifyContent: 'flex-end' },
+  modalLimit: { flex: 1, minHeight: 0, justifyContent: 'flex-end' },
   modalBackdrop: { position: 'absolute', top: 0, right: 0, bottom: 0, left: 0, backgroundColor: 'rgba(0, 0, 0, 0.7)' },
+  modalSheet: { maxHeight: '100%', flexShrink: 1 },
   modalCard: { maxHeight: '100%', flexShrink: 1, paddingHorizontal: 18, paddingTop: 10, borderTopLeftRadius: 24, borderTopRightRadius: 24, backgroundColor: '#1A1B20' },
   modalHandle: { width: 38, height: 4, marginBottom: 10, borderRadius: 2, alignSelf: 'center', backgroundColor: '#777A83' },
-  modalClose: { position: 'absolute', top: 14, right: 18, width: 32, height: 32, borderRadius: 16, alignItems: 'center', justifyContent: 'center', backgroundColor: '#30333A' },
+  modalDragHandle: { height: 24, alignSelf: 'stretch', justifyContent: 'flex-start', paddingTop: 4 },
   modalHeader: { alignItems: 'center', marginBottom: 16 },
   modalCheck: { width: 44, height: 44, marginBottom: 10, borderRadius: 14, alignItems: 'center', justifyContent: 'center', backgroundColor: '#7AE5C0' },
   modalTitle: { color: '#F5F5F5', fontSize: 21, fontWeight: '700' },
@@ -920,6 +1189,7 @@ const styles = StyleSheet.create({
   inputError: { color: '#FFB3BD' },
   descriptionInput: { minHeight: 38, paddingTop: 2, textAlignVertical: 'top' },
   priorityField: { marginBottom: 8, padding: 12, borderRadius: 14, backgroundColor: '#101114' },
+  statusRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: 8 },
   priorityOptions: { flexDirection: 'row', gap: 6, marginTop: 8 },
   priorityOption: { flex: 1, minHeight: 32, paddingHorizontal: 4, borderRadius: 10, borderWidth: 1, borderColor: 'transparent', flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 4 },
   priorityOptionText: { color: '#A6A7AE', fontSize: 10 },
@@ -929,7 +1199,7 @@ const styles = StyleSheet.create({
   cancelButtonText: { color: '#7AE5C0', fontSize: 12, fontWeight: '600' },
   createButton: { height: 48, borderRadius: 13, alignItems: 'center', justifyContent: 'center', backgroundColor: '#7AE5C0' },
   createButtonText: { color: '#10231E', fontSize: 14, fontWeight: '700' },
-  pickerRoot: { flex: 1, justifyContent: 'center', paddingHorizontal: 18 },
+  pickerRoot: { position: 'absolute', top: 0, bottom: 0, left: 0, right: 0, justifyContent: 'center', paddingHorizontal: 18 },
   pickerCard: { padding: 18, borderRadius: 24, backgroundColor: '#1A1B20' },
   iconPickerCard: { maxHeight: '80%' },
   pickerHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
