@@ -1,7 +1,5 @@
-import { ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Platform, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-
-import { BottomTabInset } from '@/constants/theme';
 
 const weekDays = [
   { label: 'Пн', date: '23' },
@@ -24,10 +22,14 @@ export default function HomeScreen() {
   const insets = useSafeAreaInsets();
 
   return (
-    <ScrollView
-      style={[styles.container, { paddingTop: insets.top }]}
-      contentContainerStyle={{ paddingBottom: insets.bottom + BottomTabInset + 16 }}
-      showsVerticalScrollIndicator={false}
+    <View
+      style={[
+        styles.container,
+        {
+          paddingTop: insets.top,
+          paddingBottom: (Platform.OS === 'android' ? 0 : insets.bottom) + 8,
+        },
+      ]}
     >
       <View style={styles.content}>
         <View style={styles.header}>
@@ -82,7 +84,15 @@ export default function HomeScreen() {
           <View style={styles.filter}><Text style={styles.filterText}>ϟ Срочные</Text></View>
         </View>
 
-        <View style={styles.taskList}>
+        <ScrollView
+          style={styles.taskList}
+          contentContainerStyle={styles.taskListContent}
+          showsVerticalScrollIndicator={false}
+          bounces={false}
+          alwaysBounceVertical={false}
+          overScrollMode="never"
+          contentInsetAdjustmentBehavior="never"
+        >
           {tasks.map((task) => (
             <View key={task.title} style={styles.taskCard}>
               <View style={[styles.taskAccent, { backgroundColor: task.color }]} />
@@ -99,7 +109,7 @@ export default function HomeScreen() {
               <View style={styles.taskCheckbox} />
             </View>
           ))}
-        </View>
+        </ScrollView>
 
         <View style={styles.completedRow}>
           <View style={styles.completedIcon}><Text style={styles.completedIconText}>✓</Text></View>
@@ -112,65 +122,66 @@ export default function HomeScreen() {
           <Text style={styles.addButtonText}>Добавить задачу</Text>
         </View>
       </View>
-    </ScrollView>
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: '#000000' },
-  content: { paddingHorizontal: 10, gap: 10 },
-  header: { minHeight: 48, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
-  title: { color: '#F5F5F5', fontSize: 22, fontWeight: '700' },
-  subtitle: { marginTop: 2, color: '#85858D', fontSize: 11 },
-  headerButton: { width: 38, height: 38, borderRadius: 12, alignItems: 'center', justifyContent: 'center', backgroundColor: '#1A1B20' },
-  headerIcon: { color: '#B9BBC2', fontSize: 18 },
-  weekCard: { height: 54, paddingHorizontal: 5, borderRadius: 13, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', backgroundColor: '#1A1B20' },
-  day: { width: 34, height: 48, borderRadius: 11, alignItems: 'center', justifyContent: 'center', gap: 1 },
+  content: { flex: 1, minHeight: 0, paddingHorizontal: 16, gap: 8 },
+  header: { minHeight: 56, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  title: { color: '#F5F5F5', fontSize: 28, fontWeight: '700' },
+  subtitle: { marginTop: 3, color: '#85858D', fontSize: 13 },
+  headerButton: { width: 44, height: 44, borderRadius: 14, alignItems: 'center', justifyContent: 'center', backgroundColor: '#1A1B20' },
+  headerIcon: { color: '#B9BBC2', fontSize: 20 },
+  weekCard: { height: 68, paddingHorizontal: 6, borderRadius: 16, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', backgroundColor: '#1A1B20' },
+  day: { width: 42, height: 58, borderRadius: 14, alignItems: 'center', justifyContent: 'center', gap: 2 },
   selectedDay: { backgroundColor: '#7AE5C0' },
-  dayLabel: { color: '#85858D', fontSize: 9 },
-  dayDate: { color: '#D5D5DA', fontSize: 11, fontWeight: '600' },
+  dayLabel: { color: '#85858D', fontSize: 11 },
+  dayDate: { color: '#D5D5DA', fontSize: 13, fontWeight: '600' },
   selectedDayText: { color: '#10231E' },
-  dayDot: { width: 3, height: 3, borderRadius: 2, backgroundColor: '#6AD6B2' },
+  dayDot: { width: 4, height: 4, borderRadius: 2, backgroundColor: '#6AD6B2' },
   selectedDayDot: { backgroundColor: '#10231E' },
-  infoRow: { flexDirection: 'row', gap: 10 },
-  infoCard: { height: 82, borderRadius: 13, backgroundColor: '#1A1B20' },
-  progressCard: { flex: 1, paddingHorizontal: 10, flexDirection: 'row', alignItems: 'center', gap: 10 },
-  meetingCard: { flex: 1.15, padding: 10 },
-  progressRing: { width: 62, height: 62, alignItems: 'center', justifyContent: 'center' },
-  progressRingBase: { position: 'absolute', width: 62, height: 62, borderRadius: 31, borderWidth: 7, borderColor: '#31403B' },
-  progressRingProgressClip: { position: 'absolute', right: 0, width: 31, height: 62, overflow: 'hidden' },
-  progressRingProgress: { position: 'absolute', left: -31, width: 62, height: 62, borderRadius: 31, borderWidth: 7, borderColor: '#8FB9A8' },
-  progressLabel: { color: '#F5F5F5', fontSize: 14, fontWeight: '600' },
-  infoValue: { color: '#F5F5F5', fontSize: 13, fontWeight: '600' },
-  infoCaption: { marginTop: 2, color: '#85858D', fontSize: 10 },
-  meetingIcon: { color: '#6AD6B2', fontSize: 17 },
-  meetingTitle: { marginTop: -1, color: '#6AD6B2', fontSize: 13, fontWeight: '600' },
-  meetingTime: { marginTop: 3, color: '#85858D', fontSize: 9 },
-  sectionHeader: { marginTop: 3, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
-  sectionTitle: { color: '#F5F5F5', fontSize: 17, fontWeight: '700' },
-  sectionCount: { color: '#85858D', fontSize: 10 },
-  filterRow: { flexDirection: 'row', gap: 7 },
-  filter: { paddingHorizontal: 14, height: 27, borderRadius: 14, alignItems: 'center', justifyContent: 'center', backgroundColor: '#1A1B20' },
+  infoRow: { flexDirection: 'row', gap: 8 },
+  infoCard: { height: 104, borderRadius: 16, backgroundColor: '#1A1B20' },
+  progressCard: { flex: 1, paddingHorizontal: 12, flexDirection: 'row', alignItems: 'center', gap: 12 },
+  meetingCard: { flex: 1.15, padding: 12 },
+  progressRing: { width: 76, height: 76, alignItems: 'center', justifyContent: 'center' },
+  progressRingBase: { position: 'absolute', width: 76, height: 76, borderRadius: 38, borderWidth: 8, borderColor: '#31403B' },
+  progressRingProgressClip: { position: 'absolute', right: 0, width: 38, height: 76, overflow: 'hidden' },
+  progressRingProgress: { position: 'absolute', left: -38, width: 76, height: 76, borderRadius: 38, borderWidth: 8, borderColor: '#8FB9A8' },
+  progressLabel: { color: '#F5F5F5', fontSize: 16, fontWeight: '600' },
+  infoValue: { color: '#F5F5F5', fontSize: 15, fontWeight: '600' },
+  infoCaption: { marginTop: 3, color: '#85858D', fontSize: 11 },
+  meetingIcon: { color: '#6AD6B2', fontSize: 20 },
+  meetingTitle: { marginTop: -1, color: '#6AD6B2', fontSize: 15, fontWeight: '600' },
+  meetingTime: { marginTop: 4, color: '#85858D', fontSize: 11 },
+  sectionHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  sectionTitle: { color: '#F5F5F5', fontSize: 20, fontWeight: '700' },
+  sectionCount: { color: '#85858D', fontSize: 12 },
+  filterRow: { flexDirection: 'row', gap: 8 },
+  filter: { paddingHorizontal: 16, height: 34, borderRadius: 17, alignItems: 'center', justifyContent: 'center', backgroundColor: '#1A1B20' },
   activeFilter: { backgroundColor: '#7AE5C0' },
-  filterText: { color: '#A6A7AE', fontSize: 10 },
-  activeFilterText: { color: '#10231E', fontSize: 10, fontWeight: '600' },
-  taskList: { gap: 6 },
-  taskCard: { minHeight: 44, borderRadius: 10, flexDirection: 'row', alignItems: 'center', overflow: 'hidden', backgroundColor: '#1A1B20' },
+  filterText: { color: '#A6A7AE', fontSize: 11 },
+  activeFilterText: { color: '#10231E', fontSize: 11, fontWeight: '600' },
+  taskList: { flex: 1, minHeight: 0 },
+  taskListContent: { gap: 6 },
+  taskCard: { minHeight: 58, borderRadius: 12, flexDirection: 'row', alignItems: 'center', overflow: 'hidden', backgroundColor: '#1A1B20' },
   taskAccent: { width: 4, alignSelf: 'stretch' },
-  taskIcon: { width: 30, height: 30, marginLeft: 7, borderRadius: 8, alignItems: 'center', justifyContent: 'center' },
-  taskIconText: { fontSize: 15 },
-  taskBody: { flex: 1, marginLeft: 8 },
-  taskTitle: { color: '#D5D5DA', fontSize: 11, fontWeight: '600' },
-  taskMeta: { flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 2 },
-  taskTag: { fontSize: 9 },
-  taskTime: { color: '#85858D', fontSize: 9 },
-  taskCheckbox: { width: 15, height: 15, marginRight: 10, borderRadius: 8, borderWidth: 1.5, borderColor: '#9A9CA5' },
-  completedRow: { height: 34, paddingHorizontal: 10, borderRadius: 10, flexDirection: 'row', alignItems: 'center', backgroundColor: '#1A1B20' },
-  completedIcon: { width: 18, height: 18, borderRadius: 9, alignItems: 'center', justifyContent: 'center', backgroundColor: '#2D846D' },
-  completedIconText: { color: '#BFF6E3', fontSize: 12, fontWeight: '700' },
-  completedText: { marginLeft: 8, color: '#C7C8CD', fontSize: 10 },
-  chevron: { marginLeft: 'auto', color: '#A6A7AE', fontSize: 17 },
-  addButton: { height: 42, marginTop: 4, borderRadius: 13, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, backgroundColor: '#7AE5C0' },
-  addIcon: { color: '#10231E', fontSize: 21, lineHeight: 21 },
-  addButtonText: { color: '#10231E', fontSize: 13, fontWeight: '700' },
+  taskIcon: { width: 38, height: 38, marginLeft: 8, borderRadius: 10, alignItems: 'center', justifyContent: 'center' },
+  taskIconText: { fontSize: 18 },
+  taskBody: { flex: 1, marginLeft: 10 },
+  taskTitle: { color: '#D5D5DA', fontSize: 13, fontWeight: '600' },
+  taskMeta: { flexDirection: 'row', alignItems: 'center', gap: 10, marginTop: 4 },
+  taskTag: { fontSize: 10 },
+  taskTime: { color: '#85858D', fontSize: 10 },
+  taskCheckbox: { width: 18, height: 18, marginRight: 12, borderRadius: 9, borderWidth: 1.5, borderColor: '#9A9CA5' },
+  completedRow: { height: 42, paddingHorizontal: 12, borderRadius: 12, flexDirection: 'row', alignItems: 'center', backgroundColor: '#1A1B20' },
+  completedIcon: { width: 22, height: 22, borderRadius: 11, alignItems: 'center', justifyContent: 'center', backgroundColor: '#2D846D' },
+  completedIconText: { color: '#BFF6E3', fontSize: 14, fontWeight: '700' },
+  completedText: { marginLeft: 9, color: '#C7C8CD', fontSize: 12 },
+  chevron: { marginLeft: 'auto', color: '#A6A7AE', fontSize: 20 },
+  addButton: { height: 52, borderRadius: 16, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, backgroundColor: '#7AE5C0' },
+  addIcon: { color: '#10231E', fontSize: 24, lineHeight: 24 },
+  addButtonText: { color: '#10231E', fontSize: 15, fontWeight: '700' },
 });
