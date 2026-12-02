@@ -2,7 +2,7 @@ import * as Haptics from 'expo-haptics';
 import { useFocusEffect } from 'expo-router';
 import Storage from 'expo-sqlite/kv-store';
 import { SymbolView } from 'expo-symbols';
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   Animated,
@@ -151,6 +151,9 @@ const greetingFor = (date: Date) => {
 const SWIPE_ACTION_WIDTH = 68;
 const SWIPE_ACTION_GAP = 2;
 const SWIPE_RIGHT_WIDTH = SWIPE_ACTION_WIDTH * 2 + SWIPE_ACTION_GAP;
+const TASK_SWIPE_START_DISTANCE = 8;
+const TASK_SWIPE_OPEN_DISTANCE = 30;
+const TASK_SWIPE_OPEN_VELOCITY = 0.45;
 
 function SwipeTask({ task, openId, onOpen, onEdit, onDelete, onDefer, onResume, onRestore, onMove, onCancel, onToggle }: {
   task: Task;
@@ -168,7 +171,7 @@ function SwipeTask({ task, openId, onOpen, onEdit, onDelete, onDefer, onResume, 
   const [position] = useState(() => new Animated.Value(0));
   const isClosing = useRef(false);
   const [closing, setClosing] = useState(false);
-  let startOffset = 0;
+  const [openDirection, setOpenDirection] = useState<-1 | 0 | 1>(0);
   const completed = task.status === 'completed';
   const leftActionCount = task.status === 'cancelled' ? 1 : task.status === 'completed' ? 2 : 3;
   const leftWidth = SWIPE_ACTION_WIDTH * leftActionCount + SWIPE_ACTION_GAP * (leftActionCount - 1);
@@ -178,19 +181,43 @@ function SwipeTask({ task, openId, onOpen, onEdit, onDelete, onDefer, onResume, 
     }
     return () => position.stopAnimation();
   }, [openId, position, task.id]);
-  const responder = PanResponder.create({
-    onMoveShouldSetPanResponder: (_, gesture) => !closing && Math.abs(gesture.dx) > 12 && Math.abs(gesture.dx) > Math.abs(gesture.dy) * 1.5,
-    onPanResponderGrant: () => { position.stopAnimation((value) => { startOffset = value; }); onOpen(task.id); },
-    onPanResponderMove: (_, gesture) => position.setValue(Math.max(-SWIPE_RIGHT_WIDTH, Math.min(leftWidth, startOffset + gesture.dx))),
-    onPanResponderRelease: (_, gesture) => {
-      const x = startOffset + gesture.dx;
-      const target = x > 50 ? leftWidth : x < -50 ? -SWIPE_RIGHT_WIDTH : 0;
-      Animated.spring(position, { toValue: target, useNativeDriver: true }).start();
-      if (target) void Haptics.selectionAsync().catch(() => {});
-      else onOpen(null);
-    },
-    onPanResponderTerminate: () => { onOpen(null); Animated.spring(position, { toValue: 0, useNativeDriver: true }).start(); },
-  });
+  const responder = useMemo(() => {
+    const startOffset = openId === task.id
+      ? openDirection > 0 ? leftWidth : openDirection < 0 ? -SWIPE_RIGHT_WIDTH : 0
+      : 0;
+    const nextResponder = PanResponder.create({
+      onMoveShouldSetPanResponder: (_, gesture) => (
+        !closing &&
+        Math.abs(gesture.dx) > TASK_SWIPE_START_DISTANCE &&
+        Math.abs(gesture.dx) > Math.abs(gesture.dy) * 1.25
+      ),
+      onPanResponderGrant: () => {
+        position.stopAnimation();
+        if (openId !== task.id) setOpenDirection(0);
+        onOpen(task.id);
+      },
+      onPanResponderMove: (_, gesture) => position.setValue(Math.max(-SWIPE_RIGHT_WIDTH, Math.min(leftWidth, startOffset + gesture.dx))),
+      onPanResponderRelease: (_, gesture) => {
+        const x = startOffset + gesture.dx;
+        const fastEnough = Math.abs(gesture.vx) > TASK_SWIPE_OPEN_VELOCITY && Math.abs(gesture.vx) > Math.abs(gesture.vy);
+        const target = x > TASK_SWIPE_OPEN_DISTANCE || (gesture.vx > TASK_SWIPE_OPEN_VELOCITY && fastEnough)
+          ? leftWidth
+          : x < -TASK_SWIPE_OPEN_DISTANCE || (gesture.vx < -TASK_SWIPE_OPEN_VELOCITY && fastEnough)
+            ? -SWIPE_RIGHT_WIDTH
+            : 0;
+        setOpenDirection(target > 0 ? 1 : target < 0 ? -1 : 0);
+        Animated.spring(position, { toValue: target, useNativeDriver: true }).start();
+        if (target) void Haptics.selectionAsync().catch(() => {});
+        else onOpen(null);
+      },
+      onPanResponderTerminate: () => {
+        setOpenDirection(0);
+        onOpen(null);
+        Animated.spring(position, { toValue: 0, useNativeDriver: true }).start();
+      },
+    });
+    return nextResponder;
+  }, [closing, leftWidth, onOpen, openDirection, openId, position, task.id]);
   const closeThen = (fn: (task: Task) => void) => {
     if (isClosing.current) return;
     isClosing.current = true;
@@ -224,7 +251,7 @@ function SwipeTask({ task, openId, onOpen, onEdit, onDelete, onDefer, onResume, 
         {action('Редактировать', { ios: 'pencil', android: 'edit', web: 'edit' }, '#8BE0BE', '#29443A', onEdit)}
         {action('Удалить', { ios: 'trash', android: 'delete_outline', web: 'delete_outline' }, '#E58B92', '#4A3035', onDelete)}
       </View>
-      <Animated.View style={{ transform: [{ translateX: position }] }} {...responder.panHandlers}>
+      <Animated.View style={{ transform: [{ translateX: position }] }} {...(responder?.panHandlers ?? {})}>
         <Pressable onPress={() => openId === task.id ? closeThen(onEdit) : onEdit(task)} style={styles.taskCard}>
           <View style={[styles.taskAccent, { backgroundColor: completed ? '#5F756D' : priorityColors[task.priority] }]} />
           <View style={[styles.taskIcon, { backgroundColor: completed ? '#263A35' : `${priorityColors[task.priority]}22` }]}>
@@ -278,6 +305,7 @@ export default function HomeScreen() {
   const [completedAnimation] = useState(() => new Animated.Value(0));
   const [sheetPosition] = useState(() => new Animated.Value(0));
   const [isSheetDismissing, setSheetDismissing] = useState(false);
+  const [modalScrollOffset] = useState<Animated.Value & { __getValue: () => number }>(() => new Animated.Value(0) as Animated.Value & { __getValue: () => number });
   const writeQueue = useRef(Promise.resolve());
 
   useEffect(() => {
@@ -475,7 +503,7 @@ export default function HomeScreen() {
     setModalVisible(true);
   };
 
-  const closeCreateTask = () => {
+  const closeCreateTask = useCallback(() => {
     Keyboard.dismiss();
     sheetPosition.stopAnimation();
     setSheetDismissing(false);
@@ -485,7 +513,7 @@ export default function HomeScreen() {
     setTitleError('');
     setTimeError('');
     setEditingTaskId(null);
-  };
+  }, [sheetPosition]);
 
   const openEditTask = (task: Task, mode: FormMode = 'edit') => {
     sheetPosition.setValue(0);
@@ -575,7 +603,7 @@ export default function HomeScreen() {
     } else setFormMode(mode);
   };
 
-  const createTask = (moveConfirmed = false) => {
+  const createTask = useCallback((moveConfirmed = false) => {
     const title = taskTitle.trim();
     if (!title) {
       setTitleError('Введите название задачи');
@@ -627,7 +655,7 @@ export default function HomeScreen() {
       return;
     }
     commit();
-  };
+  }, [closeCreateTask, editingTaskId, formMode, taskCategory, taskDate, taskDescription, taskIcon, taskPriority, taskTime, taskTitle, tasks]);
 
   const hasUnsavedChanges = !!initialDraft && (
     taskTitle !== initialDraft.title || taskDescription !== initialDraft.description ||
@@ -637,7 +665,7 @@ export default function HomeScreen() {
     formMode === 'restore' || formMode === 'resume' || formMode === 'uncomplete'
   );
 
-  const requestCloseTask = () => {
+  const requestCloseTask = useCallback(() => {
     if (!hasUnsavedChanges) {
       closeCreateTask();
       return;
@@ -651,41 +679,37 @@ export default function HomeScreen() {
       { text: 'Не сохранять', style: 'destructive', onPress: closeCreateTask },
       { text: 'Сохранить', onPress: () => createTask(completedMove) },
     ]);
-  };
+  }, [closeCreateTask, createTask, editingTaskId, formMode, hasUnsavedChanges, taskDate, taskTime, tasks]);
 
-  const sheetCallbacks = useRef({
-    canStart: true,
-    release: (_distance: number, _velocity: number) => {},
-  });
-  useLayoutEffect(() => {
-    sheetCallbacks.current = {
-      canStart: !isSheetDismissing,
-      release: (distance, velocity) => settleSheetDismiss(distance, velocity, hasUnsavedChanges, {
-        animateBack: (after) => Animated.spring(sheetPosition, { toValue: 0, useNativeDriver: true }).start(({ finished }) => {
-          if (finished) after?.();
-        }),
-        animateOut: (after) => {
-          setSheetDismissing(true);
-          Animated.timing(sheetPosition, { toValue: windowHeight, duration: 220, easing: Easing.out(Easing.cubic), useNativeDriver: true }).start(({ finished }) => {
-            if (finished) after();
-            else setSheetDismissing(false);
-          });
-        },
-        close: closeCreateTask,
-        confirm: requestCloseTask,
-      }),
-    };
-  });
-  // PanResponder only stores these callbacks; the ref is read later during touch events.
-  // eslint-disable-next-line react-hooks/refs
-  const [sheetResponder] = useState(() => PanResponder.create({
-    onStartShouldSetPanResponder: () => sheetCallbacks.current.canStart,
-    onPanResponderGrant: () => sheetPosition.stopAnimation(),
+  const sheetResponder = useMemo(() => PanResponder.create({
+    onMoveShouldSetPanResponderCapture: (_, gesture) => (
+      !isSheetDismissing &&
+      modalScrollOffset.__getValue() <= 0 &&
+      gesture.dy > 6 &&
+      gesture.dy > Math.abs(gesture.dx) * 1.15
+    ),
+    onPanResponderGrant: () => {
+      sheetPosition.stopAnimation();
+      Keyboard.dismiss();
+    },
     onPanResponderTerminationRequest: () => false,
     onPanResponderMove: (_, gesture) => sheetPosition.setValue(Math.max(0, gesture.dy)),
-    onPanResponderRelease: (_, gesture) => sheetCallbacks.current.release(gesture.dy, gesture.vy),
+    onPanResponderRelease: (_, gesture) => settleSheetDismiss(gesture.dy, gesture.vy, hasUnsavedChanges, {
+      animateBack: (after) => Animated.spring(sheetPosition, { toValue: 0, useNativeDriver: true }).start(({ finished }) => {
+        if (finished) after?.();
+      }),
+      animateOut: (after) => {
+        setSheetDismissing(true);
+        Animated.timing(sheetPosition, { toValue: windowHeight, duration: 220, easing: Easing.out(Easing.cubic), useNativeDriver: true }).start(({ finished }) => {
+          if (finished) after();
+          else setSheetDismissing(false);
+        });
+      },
+      close: closeCreateTask,
+      confirm: requestCloseTask,
+    }),
     onPanResponderTerminate: () => Animated.spring(sheetPosition, { toValue: 0, useNativeDriver: true }).start(),
-  }));
+  }), [closeCreateTask, hasUnsavedChanges, isSheetDismissing, modalScrollOffset, requestCloseTask, sheetPosition, windowHeight]);
 
   const renderTask = (task: Task) => (
     <SwipeTask
@@ -789,30 +813,33 @@ export default function HomeScreen() {
           ))}
         </View>
 
-        <ScrollView
-          style={styles.taskList}
-          contentContainerStyle={styles.taskListContent}
-          showsVerticalScrollIndicator={false}
-          bounces={false}
-          alwaysBounceVertical={false}
-          overScrollMode="never"
-          contentInsetAdjustmentBehavior="never"
-        >
-          {visibleTasks.map(renderTask)}
-          {visibleTasks.length === 0 && <Text style={styles.emptyTasks}>Нет задач в этом разделе</Text>}
-          {taskFilter === 'all' && (
-            <>
-              <Pressable accessibilityRole="button" accessibilityState={{ expanded: completedExpanded }} style={styles.completedRow} onPress={() => setCompletedExpanded((value) => !value)}>
-                <View style={styles.completedIcon}><Text style={styles.completedIconText}>✓</Text></View>
-                <Text style={styles.completedText}>Выполнено · {completedCount}</Text>
-                <Animated.Text style={[styles.chevron, { transform: [{ rotate: completedAnimation.interpolate({ inputRange: [0, 1], outputRange: ['0deg', '180deg'] }) }] }]}>⌄</Animated.Text>
-              </Pressable>
+        <View style={styles.taskArea}>
+          <ScrollView
+            style={styles.taskList}
+            contentContainerStyle={[styles.taskListContent, visibleTasks.length === 0 && styles.emptyTaskListContent]}
+            showsVerticalScrollIndicator={false}
+            bounces={false}
+            alwaysBounceVertical={false}
+            overScrollMode="never"
+            contentInsetAdjustmentBehavior="never"
+            onTouchStart={() => { if (openSwipeId) setOpenSwipeId(null); }}
+          >
+            {visibleTasks.map(renderTask)}
+            {visibleTasks.length === 0 && <View style={styles.emptyTasksContainer}><Text style={styles.emptyTasks}>Нет задач в этом разделе</Text></View>}
+            {taskFilter === 'all' && (
               <Animated.View style={{ height: completedAnimation.interpolate({ inputRange: [0, 1], outputRange: [0, completedTasks.length * 64] }), overflow: 'hidden' }}>
                 {completedTasks.map(renderTask)}
               </Animated.View>
-            </>
+            )}
+          </ScrollView>
+          {taskFilter === 'all' && (
+            <Pressable accessibilityRole="button" accessibilityState={{ expanded: completedExpanded }} style={styles.completedRow} onPress={() => setCompletedExpanded((value) => !value)}>
+              <View style={styles.completedIcon}><Text style={styles.completedIconText}>✓</Text></View>
+              <Text style={styles.completedText}>Выполнено · {completedCount}</Text>
+              <Animated.Text style={[styles.chevron, { transform: [{ rotate: completedAnimation.interpolate({ inputRange: [0, 1], outputRange: ['0deg', '180deg'] }) }] }]}>⌄</Animated.Text>
+            </Pressable>
           )}
-        </ScrollView>
+        </View>
 
         <Pressable disabled={!isTasksLoaded} style={styles.addButton} onPress={openCreateTask}>
           <Text style={styles.addIcon}>＋</Text>
@@ -835,6 +862,7 @@ export default function HomeScreen() {
           <View pointerEvents="box-none" style={[styles.modalLimit, { paddingTop: insets.top }]}>
           <Animated.View pointerEvents={isSheetDismissing ? 'none' : 'auto'} style={[styles.modalSheet, { transform: [{ translateY: sheetPosition }] }]}>
           <Animated.View
+            {...sheetResponder.panHandlers}
             style={[styles.modalCard, {
               paddingBottom: keyboardProgress.interpolate({
                 inputRange: [0, 1],
@@ -842,7 +870,7 @@ export default function HomeScreen() {
               }),
             }]}
           >
-            <View collapsable={false} {...sheetResponder.panHandlers}>
+            <View collapsable={false}>
             <View style={styles.modalDragHandle}>
               <View style={styles.modalHandle} />
             </View>
@@ -890,6 +918,11 @@ export default function HomeScreen() {
             <ScrollView
               style={styles.modalFieldsScroll}
               contentContainerStyle={styles.modalFieldsContent}
+              onScroll={Animated.event(
+                [{ nativeEvent: { contentOffset: { y: modalScrollOffset } } }],
+                { useNativeDriver: false },
+              )}
+              scrollEventThrottle={16}
               keyboardShouldPersistTaps="handled"
               showsVerticalScrollIndicator={false}
               bounces={false}
@@ -1137,8 +1170,10 @@ const styles = StyleSheet.create({
   activeFilter: { backgroundColor: '#7AE5C0' },
   filterText: { color: '#A6A7AE', fontSize: 11 },
   activeFilterText: { color: '#10231E', fontSize: 11, fontWeight: '600' },
+  taskArea: { flex: 1, minHeight: 0 },
   taskList: { flex: 1, minHeight: 0 },
   taskListContent: { gap: 6 },
+  emptyTaskListContent: { flexGrow: 1 },
   swipeContainer: { overflow: 'hidden', borderRadius: 12, marginBottom: 6 },
   swipeLeft: { position: 'absolute', left: 0, top: 0, bottom: 0, flexDirection: 'row', gap: SWIPE_ACTION_GAP },
   swipeRight: { position: 'absolute', right: 0, top: 0, bottom: 0, flexDirection: 'row', gap: SWIPE_ACTION_GAP },
@@ -1165,6 +1200,7 @@ const styles = StyleSheet.create({
   addButton: { height: 52, borderRadius: 16, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, backgroundColor: '#7AE5C0' },
   addIcon: { color: '#10231E', fontSize: 24, lineHeight: 24 },
   addButtonText: { color: '#10231E', fontSize: 15, fontWeight: '700' },
+  emptyTasksContainer: { flex: 1, minHeight: 120, alignItems: 'center', justifyContent: 'center' },
   emptyTasks: { paddingVertical: 20, color: '#85858D', textAlign: 'center', fontSize: 13 },
   modalRoot: { flex: 1, justifyContent: 'flex-end' },
   modalLimit: { flex: 1, minHeight: 0, justifyContent: 'flex-end' },

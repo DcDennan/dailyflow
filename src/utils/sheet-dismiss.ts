@@ -11,7 +11,7 @@ export function settleSheetDismiss(
   hasUnsavedChanges: boolean,
   handlers: SheetDismissHandlers,
 ) {
-  const shouldClose = distance > 100 || (distance > 8 && velocity > 0.8);
+  const shouldClose = distance > 96 || (distance > 18 && velocity > 0.55);
   if (!shouldClose) {
     handlers.animateBack();
   } else if (hasUnsavedChanges) {
