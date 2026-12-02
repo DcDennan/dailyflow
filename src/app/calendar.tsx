@@ -1,21 +1,76 @@
-import { StyleSheet, Text, View } from 'react-native';
+import * as Haptics from 'expo-haptics';
+import { router } from 'expo-router';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Alert, Animated, Easing, PanResponder, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-
+import { SwipeTask } from './index';
+import { useTasks, type Task } from '../context/task-context';
+import { taskProgress, transitionTask, type TaskAction } from '../utils/task-status';
 import { BottomTabInset } from '@/constants/theme';
+
+type CalendarPeriod = 'week' | 'month' | 'quarter';
+type CalendarStats = { active: number; completed: number; postponed: number; cancelled: number; highPriority: boolean; total: number; percent: number };
+const dayLabels = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'];
+const monthNames = ['Январь', 'Февраль', 'Март', 'Апрель', 'Май', 'Июнь', 'Июль', 'Август', 'Сентябрь', 'Октябрь', 'Ноябрь', 'Декабрь'];
+const toDateKey = (date: Date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+const fromDateKey = (key: string) => { const [year, month, day] = key.split('-').map(Number); return new Date(year, month - 1, day); };
+const addDays = (date: Date, amount: number) => { const next = new Date(date); next.setDate(next.getDate() + amount); return next; };
+const startOfWeek = (date: Date) => addDays(new Date(date.getFullYear(), date.getMonth(), date.getDate()), 1 - (date.getDay() || 7));
+const startOfMonth = (date: Date) => new Date(date.getFullYear(), date.getMonth(), 1);
+const startOfQuarter = (date: Date) => new Date(date.getFullYear(), Math.floor(date.getMonth() / 3) * 3, 1);
+const formatDate = (key: string) => { const date = fromDateKey(key); return `${date.getDate()} ${monthNames[date.getMonth()].toLowerCase()} ${date.getFullYear()}`; };
+const timeMinutes = (time: string) => { const match = time.match(/(\d{1,2})\s*:\s*(\d{2})/); return match ? Number(match[1]) * 60 + Number(match[2]) : Number.MAX_SAFE_INTEGER; };
+
+function CalendarIndicators({ stats, compact = false }: { stats: CalendarStats; compact?: boolean }) {
+  const indicators = [stats.active > 0 && '#7AE5C0', stats.completed > 0 && '#8FB9A8', stats.postponed > 0 && '#E4C86A', stats.highPriority && '#D9828B'].filter(Boolean).slice(0, 3) as string[];
+  return <View style={[styles.indicators, compact && styles.compactIndicators]}>{indicators.map((color, index) => <View key={`${color}-${index}`} style={[styles.indicator, { backgroundColor: color }]} />)}</View>;
+}
 
 export default function CalendarScreen() {
   const insets = useSafeAreaInsets();
-
-  return (
-    <View style={[styles.container, { paddingTop: insets.top + 24, paddingBottom: insets.bottom + BottomTabInset }]}>
-      <Text style={styles.title}>Календарь</Text>
-      <Text style={styles.caption}>Экран-заглушка</Text>
-    </View>
-  );
+  const { tasks, setTasks, isTasksLoaded } = useTasks();
+  const todayKey = toDateKey(new Date());
+  const [selectedDate, setSelectedDate] = useState(todayKey);
+  const [period, setPeriod] = useState<CalendarPeriod>('month');
+  const [anchorDate, setAnchorDate] = useState(() => startOfMonth(new Date()));
+  const [openSwipeId, setOpenSwipeId] = useState<string | null>(null);
+  const [progress] = useState(() => new Animated.Value(0));
+  const statsFor = useCallback((dateKey: string): CalendarStats => {
+    const dayTasks = tasks.filter((task) => task.date === dateKey);
+    const progressData = taskProgress(dayTasks);
+    return { active: dayTasks.filter((task) => task.status === 'active').length, completed: dayTasks.filter((task) => task.status === 'completed').length, postponed: dayTasks.filter((task) => task.status === 'postponed').length, cancelled: dayTasks.filter((task) => task.status === 'cancelled').length, highPriority: dayTasks.some((task) => task.status !== 'cancelled' && task.priority === 'high'), total: progressData.total, percent: progressData.percent };
+  }, [tasks]);
+  const selectedStats = statsFor(selectedDate);
+  const selectedTasks = useMemo(() => tasks.filter((task) => task.date === selectedDate).sort((a, b) => timeMinutes(a.time) - timeMinutes(b.time)), [selectedDate, tasks]);
+  useEffect(() => { Animated.timing(progress, { toValue: selectedStats.percent, duration: 240, easing: Easing.out(Easing.cubic), useNativeDriver: false }).start(); return () => progress.stopAnimation(); }, [progress, selectedStats.percent]);
+  const movePeriod = useCallback((amount: number) => { const next = new Date(anchorDate); if (period === 'week') next.setDate(next.getDate() + amount * 7); if (period === 'month') next.setMonth(next.getMonth() + amount); if (period === 'quarter') next.setMonth(next.getMonth() + amount * 3); setAnchorDate(next); }, [anchorDate, period]);
+  const goToday = () => { const today = new Date(); setSelectedDate(toDateKey(today)); setAnchorDate(period === 'week' ? startOfWeek(today) : period === 'quarter' ? startOfQuarter(today) : startOfMonth(today)); void Haptics.selectionAsync().catch(() => {}); };
+  const selectDate = (date: Date) => { const key = toDateKey(date); setSelectedDate(key); if (period === 'month') setAnchorDate(startOfMonth(date)); if (period === 'week') setAnchorDate(startOfWeek(date)); if (period === 'quarter') setAnchorDate(startOfQuarter(date)); void Haptics.selectionAsync().catch(() => {}); };
+  const navigateHome = (task?: Task, openDatePicker = false) => router.navigate({ pathname: '/', params: { calendarDate: selectedDate, openTaskId: task?.id, createTask: task ? undefined : '1', openDatePicker: openDatePicker ? '1' : undefined } });
+  const changeTask = useCallback((taskId: string, action: TaskAction) => { const at = new Date().toISOString(); setTasks((current) => current.map((task) => task.id === taskId ? transitionTask(task, action, at) : task)); void Haptics.selectionAsync().catch(() => {}); }, [setTasks]);
+  const deleteTask = (task: Task) => Alert.alert('Удалить задачу?', `«${task.title}» будет удалена из списка.`, [{ text: 'Отмена', style: 'cancel' }, { text: 'Удалить', style: 'destructive', onPress: () => setTasks((current) => current.filter((item) => item.id !== task.id)) }]);
+  const toggleTask = (task: Task) => { if (task.status === 'completed' && task.date < todayKey) { navigateHome(task); return; } changeTask(task.id, { type: task.status === 'completed' ? 'uncomplete' : 'complete' }); };
+  const calendarResponder = useMemo(() => PanResponder.create({ onMoveShouldSetPanResponder: (_, gesture) => Math.abs(gesture.dx) > 24 && Math.abs(gesture.dx) > Math.abs(gesture.dy) * 1.35, onPanResponderRelease: (_, gesture) => { if (Math.abs(gesture.dx) < 24) return; movePeriod(gesture.dx < 0 ? 1 : -1); void Haptics.selectionAsync().catch(() => {}); } }), [movePeriod]);
+  const periodTitle = period === 'week' ? `${formatDate(toDateKey(startOfWeek(anchorDate)))} – ${formatDate(toDateKey(addDays(startOfWeek(anchorDate), 6)))}` : period === 'quarter' ? `${Math.floor(anchorDate.getMonth() / 3) + 1} квартал ${anchorDate.getFullYear()}` : `${monthNames[anchorDate.getMonth()]} ${anchorDate.getFullYear()}`;
+  const renderTask = (task: Task) => <SwipeTask key={task.id} task={task} openId={openSwipeId} onOpen={setOpenSwipeId} onEdit={() => navigateHome(task)} onDelete={deleteTask} onDefer={(item) => changeTask(item.id, { type: 'postpone' })} onResume={(item) => changeTask(item.id, { type: 'resume' })} onRestore={(item) => changeTask(item.id, { type: 'restore' })} onMove={(item) => navigateHome(item, true)} onCancel={(item) => changeTask(item.id, { type: 'cancel' })} onToggle={toggleTask} />;
+  if (!isTasksLoaded) return <View style={[styles.container, { paddingTop: insets.top + 24, paddingBottom: insets.bottom + BottomTabInset }]}><Text style={styles.title}>Календарь</Text></View>;
+  return <View style={[styles.container, { paddingTop: insets.top + 16, paddingBottom: insets.bottom + BottomTabInset }]}>
+    <View style={styles.header}><View><Text style={styles.title}>Календарь</Text><Text style={styles.subtitle}>{formatDate(selectedDate)}</Text></View><Pressable style={styles.todayButton} onPress={goToday}><Text style={styles.todayButtonText}>Сегодня</Text></Pressable></View>
+    <View style={styles.periodRow}>{([['week', 'Неделя'], ['month', 'Месяц'], ['quarter', 'Квартал']] as const).map(([key, label]) => <Pressable key={key} style={[styles.periodButton, period === key && styles.periodButtonActive]} onPress={() => setPeriod(key)}><Text style={period === key ? styles.periodTextActive : styles.periodText}>{label}</Text></Pressable>)}</View>
+    <View style={styles.calendarHeader}><Pressable style={styles.arrowButton} onPress={() => movePeriod(-1)}><Text style={styles.arrow}>‹</Text></Pressable><Text style={styles.periodTitle}>{periodTitle}</Text><Pressable style={styles.arrowButton} onPress={() => movePeriod(1)}><Text style={styles.arrow}>›</Text></Pressable></View>
+    <View style={styles.calendarSurface} {...calendarResponder.panHandlers}>{period === 'week' && <WeekView anchorDate={anchorDate} selectedDate={selectedDate} statsFor={statsFor} onSelect={selectDate} />}{period === 'month' && <MonthView anchorDate={anchorDate} selectedDate={selectedDate} todayKey={todayKey} statsFor={statsFor} onSelect={selectDate} />}{period === 'quarter' && <QuarterView anchorDate={anchorDate} selectedDate={selectedDate} todayKey={todayKey} statsFor={statsFor} onSelect={selectDate} />}</View>
+    <View style={styles.selectionCard}><View style={styles.selectionTop}><View><Text style={styles.selectionDate}>{formatDate(selectedDate)}</Text><Text style={styles.selectionSummary}>{selectedStats.total} задач · {selectedStats.cancelled} отменено</Text></View><Text style={styles.percent}>{selectedStats.percent}%</Text></View><View style={styles.progressTrack}><Animated.View style={[styles.progressFill, { width: progress.interpolate({ inputRange: [0, 100], outputRange: ['0%', '100%'], extrapolate: 'clamp' }) }]} /></View></View>
+    <ScrollView style={styles.taskList} contentContainerStyle={selectedTasks.length ? styles.taskListContent : styles.emptyContent} showsVerticalScrollIndicator={false} onTouchStart={() => setOpenSwipeId(null)}>{selectedTasks.map(renderTask)}{!selectedTasks.length && <Text style={styles.emptyText}>На эту дату задач нет</Text>}</ScrollView>
+    <Pressable style={styles.addButton} onPress={() => navigateHome()}><Text style={styles.addIcon}>＋</Text><Text style={styles.addText}>Добавить задачу</Text></Pressable>
+  </View>;
 }
 
+function WeekView({ anchorDate, selectedDate, statsFor, onSelect }: { anchorDate: Date; selectedDate: string; statsFor: (key: string) => CalendarStats; onSelect: (date: Date) => void }) { const start = startOfWeek(anchorDate); return <View style={styles.weekGrid}>{Array.from({ length: 7 }, (_, index) => { const date = addDays(start, index); const key = toDateKey(date); return <Pressable key={key} style={[styles.weekDay, selectedDate === key && styles.selectedDay]} onPress={() => onSelect(date)}><Text style={[styles.dayLabel, selectedDate === key && styles.selectedDayText]}>{dayLabels[index]}</Text><Text style={[styles.dayNumber, selectedDate === key && styles.selectedDayText]}>{date.getDate()}</Text><CalendarIndicators stats={statsFor(key)} /></Pressable>; })}</View>; }
+
+function MonthView({ anchorDate, selectedDate, todayKey, statsFor, onSelect, compact = false }: { anchorDate: Date; selectedDate: string; todayKey: string; statsFor: (key: string) => CalendarStats; onSelect: (date: Date) => void; compact?: boolean }) { const first = startOfMonth(anchorDate); const leading = (first.getDay() || 7) - 1; const daysInMonth = new Date(first.getFullYear(), first.getMonth() + 1, 0).getDate(); const count = Math.ceil((leading + daysInMonth) / 7) * 7; return <View style={compact ? styles.miniMonthGrid : styles.monthGrid}><View style={styles.dayLabels}>{dayLabels.map((label) => <Text key={label} style={styles.dayLabel}>{label}</Text>)}</View><View style={styles.calendarDays}>{Array.from({ length: count }, (_, index) => { const date = new Date(first.getFullYear(), first.getMonth(), index - leading + 1); const key = toDateKey(date); const inMonth = date.getMonth() === first.getMonth(); const selected = key === selectedDate; return <Pressable key={key} style={[styles.calendarDay, selected && styles.selectedCalendarDay]} onPress={() => onSelect(date)}><Text style={[styles.calendarDayText, !inMonth && styles.outsideDayText, selected && styles.selectedDayText, key === todayKey && !selected && styles.todayText]}>{date.getDate()}</Text><CalendarIndicators stats={statsFor(key)} compact /></Pressable>; })}</View></View>; }
+
+function QuarterView({ anchorDate, selectedDate, todayKey, statsFor, onSelect }: { anchorDate: Date; selectedDate: string; todayKey: string; statsFor: (key: string) => CalendarStats; onSelect: (date: Date) => void }) { const firstMonth = Math.floor(anchorDate.getMonth() / 3) * 3; return <View style={styles.quarterGrid}>{[0, 1, 2].map((offset) => { const month = new Date(anchorDate.getFullYear(), firstMonth + offset, 1); const total = Array.from({ length: new Date(month.getFullYear(), month.getMonth() + 1, 0).getDate() }, (_, i) => statsFor(toDateKey(new Date(month.getFullYear(), month.getMonth(), i + 1)))).reduce((sum, stats) => sum + stats.total, 0); return <View key={month.toISOString()} style={styles.quarterMonth}><Text style={styles.quarterTitle}>{monthNames[month.getMonth()]} <Text style={styles.quarterCount}>{total}</Text></Text><MonthView anchorDate={month} selectedDate={selectedDate} todayKey={todayKey} statsFor={statsFor} onSelect={onSelect} compact /></View>; })}</View>; }
+
 const styles = StyleSheet.create({
-  container: { flex: 1, paddingHorizontal: 16, backgroundColor: '#000000' },
-  title: { color: '#F5F5F5', fontSize: 22, fontWeight: '700' },
-  caption: { marginTop: 8, color: '#85858D', fontSize: 12 },
+  container: { flex: 1, paddingHorizontal: 16, backgroundColor: '#000000' }, header: { minHeight: 54, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }, title: { color: '#F5F5F5', fontSize: 28, fontWeight: '700' }, subtitle: { marginTop: 3, color: '#85858D', fontSize: 12 }, todayButton: { height: 34, paddingHorizontal: 12, borderRadius: 17, alignItems: 'center', justifyContent: 'center', backgroundColor: '#1A1B20' }, todayButtonText: { color: '#7AE5C0', fontSize: 11, fontWeight: '600' }, periodRow: { flexDirection: 'row', gap: 6, marginTop: 8 }, periodButton: { flex: 1, height: 34, borderRadius: 17, alignItems: 'center', justifyContent: 'center', backgroundColor: '#1A1B20' }, periodButtonActive: { backgroundColor: '#7AE5C0' }, periodText: { color: '#A6A7AE', fontSize: 11 }, periodTextActive: { color: '#10231E', fontSize: 11, fontWeight: '700' }, calendarHeader: { height: 42, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }, periodTitle: { color: '#F5F5F5', fontSize: 15, fontWeight: '600', textAlign: 'center', flex: 1 }, arrowButton: { width: 34, height: 34, borderRadius: 17, alignItems: 'center', justifyContent: 'center', backgroundColor: '#1A1B20' }, arrow: { color: '#A6A7AE', fontSize: 27, lineHeight: 28 }, calendarSurface: { borderRadius: 16, padding: 8, backgroundColor: '#1A1B20' }, weekGrid: { flexDirection: 'row', gap: 4 }, weekDay: { flex: 1, minHeight: 82, borderRadius: 12, alignItems: 'center', justifyContent: 'center', gap: 4 }, dayLabels: { flexDirection: 'row', marginBottom: 4 }, dayLabel: { flex: 1, color: '#85858D', fontSize: 10, textAlign: 'center' }, dayNumber: { color: '#D5D5DA', fontSize: 16, fontWeight: '600' }, selectedDay: { backgroundColor: '#7AE5C0' }, selectedDayText: { color: '#10231E' }, monthGrid: {}, calendarDays: { flexDirection: 'row', flexWrap: 'wrap' }, calendarDay: { width: '14.2857%', height: 48, borderRadius: 10, alignItems: 'center', justifyContent: 'center', gap: 3 }, calendarDayText: { color: '#D5D5DA', fontSize: 12 }, outsideDayText: { color: '#4F5158' }, todayText: { color: '#7AE5C0', fontWeight: '700' }, selectedCalendarDay: { backgroundColor: '#7AE5C0' }, indicators: { height: 5, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 2 }, compactIndicators: { height: 4 }, indicator: { width: 4, height: 4, borderRadius: 2 }, selectionCard: { marginTop: 8, padding: 12, borderRadius: 14, backgroundColor: '#1A1B20' }, selectionTop: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }, selectionDate: { color: '#F5F5F5', fontSize: 13, fontWeight: '600' }, selectionSummary: { marginTop: 3, color: '#85858D', fontSize: 10 }, percent: { color: '#7AE5C0', fontSize: 18, fontWeight: '700' }, progressTrack: { height: 5, marginTop: 10, borderRadius: 3, overflow: 'hidden', backgroundColor: '#31403B' }, progressFill: { height: '100%', borderRadius: 3, backgroundColor: '#7AE5C0' }, taskList: { flex: 1, minHeight: 0, marginTop: 8 }, taskListContent: { gap: 0, paddingBottom: 6 }, emptyContent: { flexGrow: 1, alignItems: 'center', justifyContent: 'center' }, emptyText: { color: '#85858D', fontSize: 13 }, addButton: { height: 52, marginTop: 8, borderRadius: 16, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, backgroundColor: '#7AE5C0' }, addIcon: { color: '#10231E', fontSize: 24, lineHeight: 24 }, addText: { color: '#10231E', fontSize: 15, fontWeight: '700' }, quarterGrid: { gap: 8 }, quarterMonth: { padding: 8, borderRadius: 12, backgroundColor: '#101114' }, quarterTitle: { marginBottom: 5, color: '#F5F5F5', fontSize: 12, fontWeight: '600' }, quarterCount: { color: '#85858D', fontWeight: '400' }, miniMonthGrid: {},
 });

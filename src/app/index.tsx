@@ -1,6 +1,5 @@
 import * as Haptics from 'expo-haptics';
-import { useFocusEffect } from 'expo-router';
-import Storage from 'expo-sqlite/kv-store';
+import { router, useFocusEffect, useLocalSearchParams } from 'expo-router';
 import { SymbolView } from 'expo-symbols';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -24,30 +23,12 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Svg, { Circle } from 'react-native-svg';
-import { migrateTaskStatus, taskProgress, transitionTask, type TaskAction, type TaskHistoryEntry, type TaskStatus } from '../utils/task-status';
+import { useTasks, type Task, type TaskCategory, type TaskDraft, type TaskIcon, type TaskPriority } from '../context/task-context';
+import { taskProgress, transitionTask, type TaskAction, type TaskStatus } from '../utils/task-status';
 import { settleSheetDismiss } from '../utils/sheet-dismiss';
 
-type TaskCategory = 'work' | 'study' | 'sport' | 'health' | 'home' | 'shopping' | 'finance' | 'rest' | 'meeting' | 'personal' | 'other';
-type TaskPriority = 'low' | 'normal' | 'high';
-type TaskIcon = TaskCategory;
-
-type Task = {
-  id: string;
-  title: string;
-  description: string;
-  date: string;
-  time: string;
-  icon: TaskIcon;
-  category: TaskCategory;
-  priority: TaskPriority;
-  status: TaskStatus;
-  history: TaskHistoryEntry[];
-};
-
 type FormMode = 'edit' | 'move' | 'restore' | 'resume' | 'uncomplete';
-type TaskDraft = Pick<Task, 'title' | 'description' | 'date' | 'time' | 'icon' | 'category' | 'priority'>;
 
-const TASKS_STORAGE_KEY = 'dailyflow.tasks.v1';
 const dayLabels = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'];
 const monthNames = ['января', 'февраля', 'марта', 'апреля', 'мая', 'июня', 'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря'];
 const monthNamesNominative = ['Январь', 'Февраль', 'Март', 'Апрель', 'Май', 'Июнь', 'Июль', 'Август', 'Сентябрь', 'Октябрь', 'Ноябрь', 'Декабрь'];
@@ -123,24 +104,6 @@ const getTimeStartMinutes = (time: string) => {
   return hours < 24 && minutes < 60 ? hours * 60 + minutes : Number.MAX_SAFE_INTEGER;
 };
 
-const normalizeTask = (rawTask: Omit<Partial<Task>, 'status'> & { status?: TaskStatus | 'deferred'; completed?: boolean }, index: number): Task => {
-  const category = rawTask.category ?? 'other';
-  const { completed, ...preservedFields } = rawTask;
-  return {
-    ...preservedFields,
-    id: rawTask.id ?? `task-${Date.now()}-${index}`,
-    title: rawTask.title ?? '',
-    description: rawTask.description ?? '',
-    date: rawTask.date ?? toDateKey(new Date()),
-    time: rawTask.time ?? '09:00 – 10:00',
-    icon: rawTask.icon && rawTask.icon in taskIconNames ? rawTask.icon : category,
-    category,
-    priority: rawTask.priority ?? 'normal',
-    status: migrateTaskStatus({ status: rawTask.status, completed }),
-    history: Array.isArray(rawTask.history) ? rawTask.history : [],
-  };
-};
-
 const AnimatedCircle = Animated.createAnimatedComponent(Circle);
 const circumference = 2 * Math.PI * 34;
 const greetingFor = (date: Date) => {
@@ -155,7 +118,7 @@ const TASK_SWIPE_START_DISTANCE = 8;
 const TASK_SWIPE_OPEN_DISTANCE = 30;
 const TASK_SWIPE_OPEN_VELOCITY = 0.45;
 
-function SwipeTask({ task, openId, onOpen, onEdit, onDelete, onDefer, onResume, onRestore, onMove, onCancel, onToggle }: {
+export function SwipeTask({ task, openId, onOpen, onEdit, onDelete, onDefer, onResume, onRestore, onMove, onCancel, onToggle }: {
   task: Task;
   openId: string | null;
   onOpen: (id: string | null) => void;
@@ -273,12 +236,12 @@ function SwipeTask({ task, openId, onOpen, onEdit, onDelete, onDefer, onResume, 
 export default function HomeScreen() {
   const insets = useSafeAreaInsets();
   const { height: windowHeight } = useWindowDimensions();
+  const { tasks, setTasks, isTasksLoaded } = useTasks();
+  const routeParams = useLocalSearchParams<{ calendarDate?: string; createTask?: string; openTaskId?: string; openDatePicker?: string }>();
   const [now, setNow] = useState(() => new Date());
   const todayDate = toDateKey(now);
   const [selectedDate, setSelectedDate] = useState(todayDate);
   const [weekStart, setWeekStart] = useState(() => getStartOfWeek(new Date()));
-  const [tasks, setTasks] = useState<Task[]>([]);
-  const [isTasksLoaded, setTasksLoaded] = useState(false);
   const [isModalVisible, setModalVisible] = useState(false);
   const [taskTitle, setTaskTitle] = useState('');
   const [taskDescription, setTaskDescription] = useState('');
@@ -306,7 +269,6 @@ export default function HomeScreen() {
   const [sheetPosition] = useState(() => new Animated.Value(0));
   const [isSheetDismissing, setSheetDismissing] = useState(false);
   const [modalScrollOffset] = useState<Animated.Value & { __getValue: () => number }>(() => new Animated.Value(0) as Animated.Value & { __getValue: () => number });
-  const writeQueue = useRef(Promise.resolve());
 
   useEffect(() => {
     const timer = setInterval(() => setNow(new Date()), 60_000);
@@ -321,43 +283,6 @@ export default function HomeScreen() {
     setIconPickerVisible(false);
     setOpenSwipeId(null);
   }, []));
-
-  useEffect(() => {
-    let isMounted = true;
-    Storage.getItem(TASKS_STORAGE_KEY)
-      .then((serializedTasks) => {
-        if (!isMounted) return;
-        if (!serializedTasks) {
-          setTasks([]);
-        } else {
-          try {
-            const parsedTasks = JSON.parse(serializedTasks) as (Omit<Partial<Task>, 'status'> & { status?: TaskStatus | 'deferred'; completed?: boolean })[];
-            if (!Array.isArray(parsedTasks)) throw new Error('Invalid task list');
-            setTasks(parsedTasks.map(normalizeTask));
-          } catch {
-            Alert.alert('Ошибка загрузки', 'Не удалось прочитать сохранённые задачи. Данные не будут перезаписаны.');
-            return;
-          }
-        }
-        setTasksLoaded(true);
-      })
-      .catch(() => {
-        if (isMounted) Alert.alert('Ошибка загрузки', 'Не удалось открыть хранилище задач.');
-      });
-
-    return () => {
-      isMounted = false;
-    };
-  }, []);
-
-  useEffect(() => {
-    if (isTasksLoaded) {
-      const snapshot = JSON.stringify(tasks);
-      writeQueue.current = writeQueue.current.then(() => Storage.setItem(TASKS_STORAGE_KEY, snapshot)).catch(() => {
-        Alert.alert('Ошибка сохранения', 'Не удалось сохранить задачи на устройстве.');
-      });
-    }
-  }, [isTasksLoaded, tasks]);
 
   useEffect(() => {
     const showEvent = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
@@ -477,14 +402,14 @@ export default function HomeScreen() {
     selectDate(nextSelectedDate);
   };
 
-  const openDatePicker = (dateKey = selectedDate, updateTaskDate = false) => {
+  const openDatePicker = useCallback((dateKey = selectedDate, updateTaskDate = false) => {
     Keyboard.dismiss();
     setDatePickerMonth(fromDateKey(dateKey));
     setDatePickerVisible(true);
     if (updateTaskDate) setTaskDate(dateKey);
-  };
+  }, [selectedDate]);
 
-  const openCreateTask = () => {
+  const openCreateTask = useCallback(() => {
     sheetPosition.setValue(0);
     setSheetDismissing(false);
     const draft: TaskDraft = { title: '', description: '', date: selectedDate, time: '09:00 – 10:00', icon: 'personal', category: 'personal', priority: 'normal' };
@@ -501,7 +426,7 @@ export default function HomeScreen() {
     setTitleError('');
     setTimeError('');
     setModalVisible(true);
-  };
+  }, [selectedDate, sheetPosition]);
 
   const closeCreateTask = useCallback(() => {
     Keyboard.dismiss();
@@ -515,7 +440,7 @@ export default function HomeScreen() {
     setEditingTaskId(null);
   }, [sheetPosition]);
 
-  const openEditTask = (task: Task, mode: FormMode = 'edit') => {
+  const openEditTask = useCallback((task: Task, mode: FormMode = 'edit') => {
     sheetPosition.setValue(0);
     setSheetDismissing(false);
     setInitialDraft({ title: task.title, description: task.description, date: task.date, time: task.time, icon: task.icon, category: task.category, priority: task.priority });
@@ -531,7 +456,7 @@ export default function HomeScreen() {
     setTitleError('');
     setTimeError('');
     setModalVisible(true);
-  };
+  }, [sheetPosition]);
 
   const confirmDeleteTask = (task: Task) => {
     Alert.alert(
@@ -655,7 +580,7 @@ export default function HomeScreen() {
       return;
     }
     commit();
-  }, [closeCreateTask, editingTaskId, formMode, taskCategory, taskDate, taskDescription, taskIcon, taskPriority, taskTime, taskTitle, tasks]);
+  }, [closeCreateTask, editingTaskId, formMode, setTasks, taskCategory, taskDate, taskDescription, taskIcon, taskPriority, taskTime, taskTitle, tasks]);
 
   const hasUnsavedChanges = !!initialDraft && (
     taskTitle !== initialDraft.title || taskDescription !== initialDraft.description ||
@@ -680,6 +605,32 @@ export default function HomeScreen() {
       { text: 'Сохранить', onPress: () => createTask(completedMove) },
     ]);
   }, [closeCreateTask, createTask, editingTaskId, formMode, hasUnsavedChanges, taskDate, taskTime, tasks]);
+
+  useEffect(() => {
+    const calendarDate = Array.isArray(routeParams.calendarDate) ? routeParams.calendarDate[0] : routeParams.calendarDate;
+    const createTaskParam = Array.isArray(routeParams.createTask) ? routeParams.createTask[0] : routeParams.createTask;
+    const openTaskId = Array.isArray(routeParams.openTaskId) ? routeParams.openTaskId[0] : routeParams.openTaskId;
+    const shouldOpenDatePicker = (Array.isArray(routeParams.openDatePicker) ? routeParams.openDatePicker[0] : routeParams.openDatePicker) === '1';
+    if (!calendarDate && !createTaskParam && !openTaskId && !shouldOpenDatePicker) return;
+    if (!isTasksLoaded && (createTaskParam === '1' || !!openTaskId)) return;
+    const timeout = setTimeout(() => {
+      if (calendarDate && /^\d{4}-\d{2}-\d{2}$/.test(calendarDate)) {
+        setSelectedDate(calendarDate);
+        setWeekStart(getStartOfWeek(fromDateKey(calendarDate)));
+      }
+      if (openTaskId) {
+        const task = tasks.find((item) => item.id === openTaskId);
+        if (task) {
+          openEditTask(task);
+          if (shouldOpenDatePicker) openDatePicker(task.date, true);
+        }
+      } else if (createTaskParam === '1') {
+        openCreateTask();
+      }
+    }, 0);
+    router.setParams({ calendarDate: undefined, createTask: undefined, openTaskId: undefined, openDatePicker: undefined });
+    return () => clearTimeout(timeout);
+  }, [isTasksLoaded, openCreateTask, openDatePicker, openEditTask, routeParams.calendarDate, routeParams.createTask, routeParams.openDatePicker, routeParams.openTaskId, tasks]);
 
   const sheetResponder = useMemo(() => PanResponder.create({
     onMoveShouldSetPanResponderCapture: (_, gesture) => (
